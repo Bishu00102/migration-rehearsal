@@ -165,8 +165,8 @@ export async function createScratch(serverUrl, source, name, verbose) {
     }
     return scratchUrl;
 }
-export async function dropScratch(serverUrl, source, name) {
-    const admin = adminUrl(serverUrl, source);
+export async function dropScratch(serverUrl, name) {
+    const admin = databaseOf(serverUrl) === name ? withDatabase(serverUrl, 'postgres') : serverUrl;
     await withClient(admin, async (c) => {
         try {
             await c.query(`DROP DATABASE IF EXISTS ${quoteIdent(name)} WITH (FORCE)`);

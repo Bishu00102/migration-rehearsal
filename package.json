@@ -1,6 +1,6 @@
 {
   "name": "migration-rehearsal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Rehearse database migrations on a copy of real-sized data: run up, down and up again, then report schema drift, lost data, long table locks and slow statements.",
   "type": "module",
   "bin": {
@@ -42,7 +42,8 @@
     "url": "https://github.com/Bishu00102/migration-rehearsal/issues"
   },
   "dependencies": {
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

@@ -37,6 +37,9 @@ jobs:
     name: GitHub Action end to end
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
     services:
       postgres:
         image: postgres:17
@@ -78,6 +81,27 @@ jobs:
           dump: ${{ runner.temp }}/shop.dump
           up-file: test/fixtures/leaky-up.sql
           down-file: test/fixtures/leaky-down.sql
+          comment: ${{ github.event_name == 'pull_request' }}
+          comment-key: leaky
+
+      - name: Write the queries the deployed app runs
+        run: |
+          printf -- "-- name: user by email\nSELECT id, name FROM users WHERE email = 'user1@example.test';\n" > "$RUNNER_TEMP/app.sql"
+
+      - name: Rehearse a rename that breaks the running app, under simulated traffic
+        id: rename
+        continue-on-error: true
+        uses: ./
+        with:
+          server-url: postgres://postgres:pw@localhost:5432/postgres
+          template: shop
+          up-file: test/fixtures/rename-up.sql
+          down-file: test/fixtures/rename-down.sql
+          check-queries: ${{ runner.temp }}/app.sql
+          traffic: 'true'
+          args: |
+            --hint-min-rows
+            1000
 
       - name: Check the verdicts
         run: |
@@ -85,5 +109,13 @@ jobs:
           test "${{ steps.good.outputs.verdict }}" = pass
           test "${{ steps.leaky.outputs.verdict }}" = fail
           grep -q 'did not restore the original schema' "${{ steps.leaky.outputs.report-markdown }}"
+          test "${{ steps.rename.outputs.verdict }}" = fail
+          node -e '
+            const fs = require("fs"); const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); const s = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const ids = r.findings.map((f) => f.id);
+            for (const id of ["APP_COMPAT_BROKEN", "RISK_RENAME"]) if (!ids.includes(id)) throw new Error(id + " missing: " + ids);
+            if (!r.phases.some((p) => p.traffic.length)) throw new Error("no traffic recorded");
+            if (s.version !== "2.1.0" || !s.runs[0].results.some((x) => x.ruleId === "APP_COMPAT_BROKEN")) throw new Error("bad SARIF");
+          ' "${{ steps.rename.outputs.report-json }}" "${{ steps.rename.outputs.report-sarif }}"
           left=$(psql -Atc "SELECT count(*) FROM pg_database WHERE datname LIKE 'rehearsal\_%'")
           test "$left" = 0

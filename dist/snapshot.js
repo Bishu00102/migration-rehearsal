@@ -206,6 +206,59 @@ export async function readTable(c, table, mode) {
       FROM (SELECT md5(to_jsonb(t)::text) AS h FROM ${qualified(table)} AS t) s`);
     return { rows: Number(r.rows[0].n), checksum: `${r.rows[0].a}:${r.rows[0].b}` };
 }
+/** Physical files of every table and index. */
+export async function readStorage(c, ignored) {
+    const res = await c.query(`
+    SELECT n.nspname, c.relname, c.relkind, c.oid::text AS oid, pg_relation_filenode(c.oid)::text AS filenode,
+           CASE WHEN c.relkind = 'i' THEN pg_relation_size(c.oid) ELSE pg_total_relation_size(c.oid) END AS bytes,
+           tn.nspname AS tschema, tc.relname AS tname
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_index i ON i.indexrelid = c.oid
+      LEFT JOIN pg_class tc ON tc.oid = i.indrelid
+      LEFT JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+     WHERE c.relkind IN ('r', 'm', 'i') AND ${NS_FILTER} AND ${notFromExtension('pg_class', 'c.oid')}`);
+    const out = {};
+    for (const r of res.rows) {
+        const name = `${r.nspname}.${r.relname}`;
+        const table = r.relkind === 'i' ? `${r.tschema}.${r.tname}` : name;
+        if (isIgnored(table, ignored))
+            continue;
+        out[`${r.relkind === 'i' ? 'index' : 'table'} ${name}`] = {
+            kind: r.relkind === 'i' ? 'index' : 'table',
+            table,
+            oid: r.oid,
+            filenode: r.filenode ?? '',
+            bytes: Number(r.bytes),
+        };
+    }
+    return out;
+}
+const KNOWN_HISTORY = new Set(DEFAULT_IGNORED_TABLES);
+/**
+ * Fingerprints of skipped tables, so step counting and "did anything change" still see them.
+ * Known migration-history tables are small and get a checksum. Tables the user skipped with
+ * --ignore-table may be big (an audit log), so they only get a row count.
+ */
+export async function readHistory(c, ignored) {
+    const res = await c.query(`
+    SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind = 'r' AND ${NS_FILTER}`);
+    const out = {};
+    for (const r of res.rows) {
+        const table = `${r.nspname}.${r.relname}`;
+        if (!isIgnored(table, ignored))
+            continue;
+        try {
+            const t = await readTable(c, table, isIgnored(table, KNOWN_HISTORY) ? 'checksum' : 'count');
+            out[table] = `${t.rows}:${t.checksum}`;
+        }
+        catch {
+            // A table we may not read is simply not tracked.
+        }
+    }
+    return out;
+}
 export async function snapshot(c, mode, ignored) {
     const schema = await readSchema(c, ignored);
     const data = {};
@@ -213,5 +266,34 @@ export async function snapshot(c, mode, ignored) {
         for (const table of await listDataTables(c, ignored))
             data[table] = await readTable(c, table, mode);
     }
-    return { schema, data };
+    const history = await readHistory(c, ignored);
+    const storage = await readStorage(c, ignored);
+    const dbBytes = Number((await c.query('SELECT pg_database_size(current_database()) AS b')).rows[0].b);
+    return { schema, data, history, storage, dbBytes };
+}
+/** How many rows the history tables gained between two snapshots: a count of applied migrations. */
+export function appliedCount(before, after) {
+    let n = 0;
+    for (const [table, fp] of Object.entries(after.history)) {
+        const rowsAfter = Number(fp.split(':')[0]);
+        const rowsBefore = before.history[table] ? Number(before.history[table].split(':')[0]) : 0;
+        n += Math.max(0, rowsAfter - rowsBefore);
+    }
+    return n;
+}
+/** Tables and indexes that kept their identity but got new files: Postgres rewrote them. */
+export function findRewrites(before, after) {
+    const out = [];
+    for (const [key, a] of Object.entries(after.storage)) {
+        const b = before.storage[key];
+        if (!b || b.oid !== a.oid || b.filenode === a.filenode)
+            continue;
+        const rowsBefore = before.data[a.table]?.rows ?? 0;
+        const rowsAfter = after.data[a.table]?.rows ?? 0;
+        // TRUNCATE also swaps files; that is data removal, which other checks report.
+        if (a.kind === 'table' && rowsBefore > 0 && rowsAfter === 0)
+            continue;
+        out.push({ kind: a.kind, name: key.slice(key.indexOf(' ') + 1), table: a.table, bytesBefore: b.bytes, bytesAfter: a.bytes, rows: rowsAfter });
+    }
+    return out.sort((x, y) => y.bytesAfter - x.bytesAfter);
 }

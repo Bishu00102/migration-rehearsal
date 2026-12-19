@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { diffData, diffSchema } from '../dist/diff.js';
 import { mergeLocks } from '../dist/rehearse.js';
+import { parse } from '../dist/args.js';
+import { parseCheckQueries, splitSql } from '../dist/checks.js';
+import { parseBytes } from '../dist/format.js';
+import { writeFileSync } from 'node:fs';
 import { startPostgres } from './pg-server.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -74,7 +78,8 @@ before(async () => {
     `CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL UNIQUE, name text);
      CREATE TABLE orders (id bigserial PRIMARY KEY, user_id int NOT NULL REFERENCES users, amount numeric(10,2), created_at timestamptz DEFAULT now());
      INSERT INTO users (email, name) SELECT 'user' || g || '@example.test', 'User ' || g FROM generate_series(1, 2000) g;
-     INSERT INTO orders (user_id, amount) SELECT 1 + g % 2000, (g % 500) / 3.0 FROM generate_series(1, 6000) g;`,
+     INSERT INTO orders (user_id, amount) SELECT 1 + g % 2000, (g % 500) / 3.0 FROM generate_series(1, 6000) g;
+     CREATE INDEX orders_user_idx ON orders (user_id);`,
   );
 });
 
@@ -88,7 +93,7 @@ describe('rehearsing migrations', () => {
     const r = await rehearse(['--template', 'source', '--up-file', fx('good-up.sql'), '--down-file', fx('good-down.sql')]);
     assert.equal(r.code, 0, r.stdout + r.stderr);
     assert.equal(r.report.verdict, 'pass');
-    assert.deepEqual(r.report.phases.map((p) => [p.phase, p.ok]), [['up', true], ['down', true], ['reapply', true]]);
+    assert.deepEqual(r.report.phases.map((p) => [p.kind, p.ok]), [['up', true], ['down', true], ['reapply', true]]);
     assert.equal(r.report.tables, 2);
     assert.equal(r.report.rows, 8000);
     assert.deepEqual(r.report.findings.filter((f) => f.severity !== 'info'), []);
@@ -110,7 +115,7 @@ describe('rehearsing migrations', () => {
     assert.equal(finding(r, 'DOWN_SCHEMA_DRIFT'), undefined);
     const f = finding(r, 'DOWN_DATA_LOSS');
     assert.ok(f, ids(r).join());
-    assert.ok(f.details.some((d) => d.includes('public.users: same 2000 rows, but their contents changed')), f.details.join('\n'));
+    assert.ok(f.details.some((d) => d.includes('public.users: same 2,000 rows, but their contents changed')), f.details.join('\n'));
   });
 
   test('a table locked longer than --max-lock fails the run', async () => {
@@ -217,6 +222,202 @@ describe('rehearsing migrations', () => {
   });
 });
 
+describe('measurements and hints', () => {
+  const hint = ['--hint-min-rows', '1000'];
+
+  test('each step reports its time, WAL and disk use', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('good-up.sql'), '--down-file', fx('good-down.sql')]);
+    assert.equal(r.code, 0, r.stdout);
+    for (const p of r.report.phases) {
+      assert.equal(typeof p.walBytes, 'number');
+      assert.ok(p.walBytes > 0, `${p.label} wrote no WAL`);
+      assert.ok(p.peakDbBytes >= p.dbBytesBefore);
+    }
+    assert.match(r.stdout, /WAL/);
+  });
+
+  test('a column type change is reported as a table rewrite with a safer recipe', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('rewrite-up.sql'), '--down-file', fx('rewrite-down.sql'), ...hint]);
+    assert.equal(r.code, 0, r.stdout);
+    const rw = r.report.phases[0].rewrites.find((x) => x.kind === 'table' && x.table === 'public.orders');
+    assert.ok(rw, JSON.stringify(r.report.phases[0].rewrites));
+    assert.equal(rw.rows, 6000);
+    const f = finding(r, 'RISK_TABLE_REWRITE');
+    assert.match(f.title, /changing the type of amount/);
+    assert.match(f.details.join(' '), /new column of the new type/);
+    assert.match(r.stdout, /Rewrites/);
+  });
+
+  test('--max-wal fails a step that writes too much WAL', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('rewrite-up.sql'), '--max-wal', '1KB']);
+    assert.equal(r.code, 1);
+    assert.ok(finding(r, 'MAX_WAL'));
+  });
+
+  test('an index built without CONCURRENTLY is flagged with the measured write block', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('index-up.sql'), '--down-file', fx('index-down.sql'), ...hint]);
+    const f = finding(r, 'RISK_INDEX_BLOCKS_WRITES');
+    assert.ok(f, ids(r).join());
+    assert.match(f.details.join(' '), /CREATE INDEX CONCURRENTLY/);
+    assert.match(f.details.join(' '), /blocked writes for ~/);
+  });
+
+  test('a foreign key validated in the same step is flagged', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('fk-up.sql'), '--down-file', fx('fk-down.sql'), ...hint]);
+    const f = finding(r, 'RISK_CONSTRAINT_VALIDATION');
+    assert.ok(f, ids(r).join());
+    assert.match(f.details.join(' '), /NOT VALID/);
+  });
+
+  test('SET NOT NULL on a big table is flagged', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('notnull-up.sql'), '--down-file', fx('notnull-down.sql'), ...hint]);
+    assert.ok(finding(r, 'RISK_SET_NOT_NULL'), ids(r).join());
+  });
+
+  test('simulated traffic times out behind a long lock', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('slow-up.sql'), '--traffic', '--traffic-timeout', '300', '--traffic-tables', 'orders', '--max-lock', '60000']);
+    assert.equal(r.code, 1);
+    const t = r.report.phases[0].traffic.find((x) => x.table === 'public.orders');
+    assert.ok(t, JSON.stringify(r.report.phases[0].traffic));
+    assert.ok(t.timeouts > 0, JSON.stringify(t));
+    assert.ok(t.reads > 0 && t.writes > 0, JSON.stringify(t));
+    assert.match(finding(r, 'TRAFFIC_TIMEOUTS').title, /public\.orders timed out/);
+  });
+
+  test('simulated traffic changes no data and passes a harmless migration', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('good-up.sql'), '--down-file', fx('good-down.sql'), '--traffic']);
+    assert.equal(r.code, 0, r.stdout);
+    const queries = r.report.phases.flatMap((p) => p.traffic).reduce((n, t) => n + t.reads + t.writes, 0);
+    assert.ok(queries > 0);
+    assert.equal(finding(r, 'DOWN_DATA_LOSS'), undefined);
+    assert.equal(finding(r, 'TRAFFIC_TIMEOUTS'), undefined);
+  });
+
+  test('hints stay quiet below --hint-min-rows', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('fk-up.sql'), '--down-file', fx('fk-down.sql')]);
+    assert.equal(finding(r, 'RISK_CONSTRAINT_VALIDATION'), undefined);
+  });
+});
+
+describe('current-app queries', () => {
+  test('a rename breaks the running app: flagged as a rename and as a broken query', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('rename-up.sql'), '--down-file', fx('rename-down.sql'), '--check-queries', fx('app-queries.sql')]);
+    assert.equal(r.code, 1);
+    assert.ok(finding(r, 'RISK_RENAME'));
+    const broken = finding(r, 'APP_COMPAT_BROKEN');
+    assert.match(broken.title, /"user by email"/);
+    assert.match(broken.details[0], /column "name" does not exist/);
+    // After rolling back, the queries work again.
+    assert.equal(finding(r, 'ROLLBACK_COMPAT_BROKEN'), undefined);
+    const invalid = finding(r, 'CHECK_QUERY_INVALID');
+    assert.match(invalid.title, /broken from the start/);
+    assert.deepEqual(r.report.checks.map((c) => c.status), ['broken', 'ok', 'invalid']);
+  });
+
+  test('dropping an index the app relies on shows up as a plan regression', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('dropidx-up.sql'), '--down-file', fx('dropidx-down.sql'), '--check-queries', fx('app-queries.sql')]);
+    const f = finding(r, 'PLAN_REGRESSION');
+    assert.ok(f, ids(r).join());
+    assert.match(f.title, /"orders of a user"/);
+    assert.match(f.details[0], /orders_user_idx/);
+  });
+
+  test('check queries are split on semicolons but not inside strings or dollar quotes', () => {
+    const parts = splitSql(`SELECT 'a;b'; -- c;\nSELECT $x$ ; $x$; SELECT "we;ird" FROM t`);
+    assert.deepEqual(parts.map((p) => p.sql), ["SELECT 'a;b'", 'SELECT $x$ ; $x$', 'SELECT "we;ird" FROM t']);
+    const named = parseCheckQueries('-- name: first\nSELECT 1;\nSELECT 2');
+    assert.equal(named[0].name, 'first');
+    assert.match(named[1].name, /^query 2/);
+  });
+});
+
+describe('one migration at a time', () => {
+  test('several SQL files are rehearsed separately and the leaky one is named', async () => {
+    const r = await rehearse([
+      '--template', 'source',
+      '--up-file', fx('m1-up.sql'), '--up-file', fx('m2-up.sql'),
+      '--down-file', fx('m1-down.sql'), '--down-file', fx('m2-down.sql'),
+    ]);
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.report.migrations, ['m1-up', 'm2-up']);
+    assert.deepEqual(r.report.phases.map((p) => p.label), ['up 1/2', 'up 2/2', 'down 2/2', 'down 1/2', 'up again 1/2', 'up again 2/2']);
+    const drift = r.report.findings.filter((f) => f.id === 'DOWN_SCHEMA_DRIFT');
+    assert.equal(drift.length, 1);
+    assert.equal(drift[0].phase, 'down 2/2');
+    assert.ok(drift[0].details.some((d) => d.startsWith('+ index public.tags_label_idx')));
+    assert.equal(drift[0].file, 'test/fixtures/m2-down.sql');
+  });
+
+  test('--each runs step commands until nothing is pending', async () => {
+    const dir = 'test/fixtures/steps';
+    const r = await rehearse([
+      '--template', 'source',
+      '--step-up', `node test/fixtures/step.mjs up ${dir}`,
+      '--step-down', `node test/fixtures/step.mjs down ${dir}`,
+      '--ignore-table', 'step_migrations',
+    ]);
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.deepEqual(r.report.phases.map((p) => p.label), ['up #1', 'up #2', 'down #2', 'down #1', 'up again #1', 'up again #2']);
+    assert.match(r.report.phases[0].output, /applied 001_tags/);
+    assert.match(r.report.phases[1].output, /applied 002_tag_color/);
+  });
+});
+
+describe('config file, presets and SARIF', () => {
+  test('options can come from rehearsal.yml; the command line wins', async () => {
+    const dir = mkdtempSync(join(out, 'cfg-'));
+    writeFileSync(
+      join(dir, 'rehearsal.yml'),
+      `template: source\nup-file: ${JSON.stringify(fx('leaky-up.sql'))}\ndown-file: ${JSON.stringify(fx('leaky-down.sql'))}\nmax-lock: 1234\nreapply: false\nhints: true\n`,
+    );
+    const r = await rehearse(['--cwd', dir, '--max-lock', '4321']);
+    assert.match(r.stderr, /Using rehearsal\.yml/);
+    assert.equal(r.report.thresholds.maxLockMs, 4321);
+    assert.deepEqual(r.report.phases.map((p) => p.kind), ['up', 'down']);
+    assert.ok(finding(r, 'DOWN_SCHEMA_DRIFT'));
+  });
+
+  test('presets fill in the commands, and --each switches to one at a time', () => {
+    const env = process.env.REHEARSAL_SERVER_URL;
+    process.env.REHEARSAL_SERVER_URL = 'postgres://localhost/postgres';
+    try {
+      const knex = parse(['--template', 't', '--preset', 'knex']);
+      assert.equal(knex.options.steps[0].up.command, 'npx knex migrate:latest');
+      assert.equal(knex.options.steps[0].down.command, 'npx knex migrate:rollback');
+      const each = parse(['--template', 't', '--preset', 'knex', '--each']);
+      assert.equal(each.options.steps, null);
+      assert.equal(each.options.iterate.up.command, 'npx knex migrate:up');
+      const gm = parse(['--template', 't', '--preset', 'golang-migrate']);
+      assert.equal(gm.options.iterate.up.command, 'migrate -path {dir} -database "{url}" up 1');
+      assert.equal(gm.options.migrationsDir, 'db/migrations');
+      const own = parse(['--template', 't', '--preset', 'rails', '--down', 'my-down']);
+      assert.equal(own.options.steps[0].down.command, 'my-down');
+      assert.throws(() => parse(['--template', 't', '--preset', 'nope']), /Unknown --preset/);
+    } finally {
+      process.env.REHEARSAL_SERVER_URL = env;
+    }
+  });
+
+  test('SARIF points findings at the migration file', async () => {
+    const sarif = join(out, 'out.sarif');
+    const r = await rehearse(['--template', 'source', '--up-file', fx('leaky-up.sql'), '--down-file', fx('leaky-down.sql'), '--sarif', sarif]);
+    assert.equal(r.code, 1);
+    const doc = JSON.parse(readFileSync(sarif, 'utf8'));
+    assert.equal(doc.version, '2.1.0');
+    const res = doc.runs[0].results.find((x) => x.ruleId === 'DOWN_SCHEMA_DRIFT');
+    assert.equal(res.level, 'error');
+    assert.equal(res.locations[0].physicalLocation.artifactLocation.uri, 'test/fixtures/leaky-down.sql');
+    assert.ok(doc.runs[0].tool.driver.rules.some((x) => x.id === 'DOWN_SCHEMA_DRIFT'));
+  });
+
+  test('sizes parse with units', () => {
+    assert.equal(parseBytes('2GB'), 2 * 1024 ** 3);
+    assert.equal(parseBytes('512 mb'), 512 * 1024 ** 2);
+    assert.equal(parseBytes('100'), 100);
+    assert.throws(() => parseBytes('lots'));
+  });
+});
+
 describe('command line', () => {
   test('missing options are usage errors with exit code 2', () => {
     const run = (args, env = {}) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: { ...process.env, REHEARSAL_SERVER_URL: '', ...env } });
@@ -224,7 +425,7 @@ describe('command line', () => {
     const noSource = run(['--server', 'postgres://localhost/postgres', '--up', 'x']);
     assert.equal(noSource.status, 2);
     assert.match(noSource.stderr, /exactly one source/);
-    assert.match(run(['--server', 'postgres://localhost/postgres', '--template', 't']).stderr, /--up or --up-file/);
+    assert.match(run(['--server', 'postgres://localhost/postgres', '--template', 't']).stderr, /--up, --up-file, --step-up or --preset/);
     assert.match(run(['--server', 'mysql://localhost/db', '--template', 't', '--up', 'x']).stderr, /postgres:\/\//);
     assert.match(run(['--help']).stdout, /up {2}→ {2}down {2}→ {2}up again/);
   });
