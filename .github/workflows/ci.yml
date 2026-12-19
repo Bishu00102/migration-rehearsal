@@ -109,6 +109,7 @@ jobs:
           # No PR comment here: this run fails on purpose, and a comment on every PR
           # emails the owner a red "FAIL". The comment text is still checked below.
           comment: 'false'
+          comment-key: leaky # also names the report files, so later steps don't overwrite them
 
       - name: Write the queries the deployed app runs
         run: |
