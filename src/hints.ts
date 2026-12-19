@@ -63,7 +63,7 @@ export function riskHints(ctx: Context): Finding[] {
     const viaConstraint = ctx.diff.added.some((c) => c.key.startsWith('constraint ') && c.table === table && /^(UNIQUE|PRIMARY KEY|EXCLUDE)/.test(c.def));
     if (viaConstraint) continue; // reported below
     const blocked = ctx.locks.some((l) => l.table === table && (l.mode === 'ShareLock' || l.mode === 'ShareRowExclusiveLock'));
-    if (!blocked) continue;
+    if (!blocked || !big(ctx, table)) continue;
     add('RISK_INDEX_BLOCKS_WRITES', table, `building ${a.key.slice(6)} blocked writes to ${table}`, [
       'CREATE INDEX CONCURRENTLY ... (outside a transaction block).',
       'It takes longer but lets reads and writes continue. If it fails, drop the INVALID index and retry.',

@@ -377,7 +377,7 @@ describe('measurements and hints', () => {
     const f = finding(r, 'RISK_INDEX_BLOCKS_WRITES');
     assert.ok(f, ids(r).join());
     assert.match(f.details.join(' '), /CREATE INDEX CONCURRENTLY/);
-    assert.match(f.details.join(' '), /blocked writes for ~/);
+    assert.match(f.details.join(' '), /blocked writes for [~<]\d/);
   });
 
   test('a foreign key validated in the same step is flagged', async () => {
@@ -414,6 +414,11 @@ describe('measurements and hints', () => {
   test('hints stay quiet below --hint-min-rows', async () => {
     const r = await rehearse(['--template', 'source', '--up-file', fx('fk-up.sql'), '--down-file', fx('fk-down.sql')]);
     assert.equal(finding(r, 'RISK_CONSTRAINT_VALIDATION'), undefined);
+  });
+
+  test('a quick index build on a small table is not flagged, even if a sample catches its lock', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('good-up.sql'), '--down-file', fx('good-down.sql'), '--poll', '10']);
+    assert.equal(finding(r, 'RISK_INDEX_BLOCKS_WRITES'), undefined);
   });
 });
 
