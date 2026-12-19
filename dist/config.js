@@ -32,8 +32,10 @@ export function loadConfig(file, known) {
                 mask = value;
             continue;
         }
-        if (value === false && NEGATED[key]) {
-            argv.push(NEGATED[key]);
+        if (NEGATED[key] && typeof value === 'boolean') {
+            // reapply / hints are on by default; only false changes anything.
+            if (value === false)
+                argv.push(NEGATED[key]);
             continue;
         }
         if (!known.has(key))

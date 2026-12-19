@@ -368,7 +368,7 @@ describe('config file, presets and SARIF', () => {
     const dir = mkdtempSync(join(out, 'cfg-'));
     writeFileSync(
       join(dir, 'rehearsal.yml'),
-      `template: source\nup-file: ${JSON.stringify(fx('leaky-up.sql'))}\ndown-file: ${JSON.stringify(fx('leaky-down.sql'))}\nmax-lock: 1234\nreapply: false\n`,
+      `template: source\nup-file: ${JSON.stringify(fx('leaky-up.sql'))}\ndown-file: ${JSON.stringify(fx('leaky-down.sql'))}\nmax-lock: 1234\nreapply: false\nhints: true\n`,
     );
     const r = await rehearse(['--cwd', dir, '--max-lock', '4321']);
     assert.match(r.stderr, /Using rehearsal\.yml/);

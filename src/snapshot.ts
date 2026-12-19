@@ -251,7 +251,13 @@ export async function readStorage(c: pg.Client, ignored: Set<string>): Promise<R
   return out;
 }
 
-/** Fingerprints of migration-history tables that exist. */
+const KNOWN_HISTORY = new Set(DEFAULT_IGNORED_TABLES);
+
+/**
+ * Fingerprints of skipped tables, so step counting and "did anything change" still see them.
+ * Known migration-history tables are small and get a checksum. Tables the user skipped with
+ * --ignore-table may be big (an audit log), so they only get a row count.
+ */
 export async function readHistory(c: pg.Client, ignored: Set<string>): Promise<Record<string, string>> {
   const res = await c.query(`
     SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -261,7 +267,7 @@ export async function readHistory(c: pg.Client, ignored: Set<string>): Promise<R
     const table = `${r.nspname}.${r.relname}`;
     if (!isIgnored(table, ignored)) continue;
     try {
-      const t = await readTable(c, table, 'checksum');
+      const t = await readTable(c, table, isIgnored(table, KNOWN_HISTORY) ? 'checksum' : 'count');
       out[table] = `${t.rows}:${t.checksum}`;
     } catch {
       // A table we may not read is simply not tracked.

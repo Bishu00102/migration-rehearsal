@@ -40,8 +40,9 @@ export function loadConfig(file: string, known: Set<string>): LoadedConfig {
       else if (value && typeof value === 'object') mask = value as LoadedConfig['mask'];
       continue;
     }
-    if (value === false && NEGATED[key]) {
-      argv.push(NEGATED[key]);
+    if (NEGATED[key] && typeof value === 'boolean') {
+      // reapply / hints are on by default; only false changes anything.
+      if (value === false) argv.push(NEGATED[key]);
       continue;
     }
     if (!known.has(key)) throw new Error(`${file}: unknown option "${key}"`);
