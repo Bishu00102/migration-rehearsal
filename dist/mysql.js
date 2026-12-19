@@ -31,6 +31,11 @@ async function rows(c, sql, params = []) {
     const [r] = await c.query(sql, params);
     return r;
 }
+/** Points schema-qualified references at the copy, so routines and views never touch the source. */
+export function retarget(sql, source, target) {
+    const esc = source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return sql.split(`${qi(source)}.`).join(`${qi(target)}.`).replace(new RegExp(`(?<![\\w$\`.])${esc}\\.(?=[\\w$\`])`, 'g'), `${qi(target)}.`);
+}
 const stripDefiner = (sql) => sql.replace(/\s+DEFINER\s*=\s*(`[^`]*`|'[^']*'|\S+)@(`[^`]*`|'[^']*'|\S+)/i, '');
 /** Copies a database on the same server into `target`, which must exist. */
 async function copyDatabase(serverUrl, source, target, log) {
@@ -44,7 +49,7 @@ async function copyDatabase(serverUrl, source, target, log) {
             const name = String(t.name);
             const [create] = await rows(c, `SHOW CREATE TABLE ${qi(source)}.${qi(name)}`);
             await c.query(String(create['Create Table']));
-            const cols = await rows(c, `SELECT COLUMN_NAME AS col FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND EXTRA NOT LIKE '%GENERATED%' ORDER BY ORDINAL_POSITION`, [source, name]);
+            const cols = await rows(c, `SELECT COLUMN_NAME AS col FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND EXTRA NOT REGEXP 'VIRTUAL GENERATED|STORED GENERATED' ORDER BY ORDINAL_POSITION`, [source, name]);
             const list = cols.map((x) => qi(String(x.col))).join(', ');
             await c.query(`INSERT INTO ${qi(target)}.${qi(name)} (${list}) SELECT ${list} FROM ${qi(source)}.${qi(name)}`);
         }
@@ -54,7 +59,7 @@ async function copyDatabase(serverUrl, source, target, log) {
             const failed = [];
             for (const v of views) {
                 const [create] = await rows(c, `SHOW CREATE VIEW ${qi(source)}.${qi(String(v.name))}`);
-                const sql = stripDefiner(String(create['Create View'])).split(`${qi(source)}.`).join(`${qi(target)}.`);
+                const sql = retarget(stripDefiner(String(create['Create View'])), source, target);
                 try {
                     await c.query(sql);
                 }
@@ -77,11 +82,11 @@ async function copyDatabase(serverUrl, source, target, log) {
                 skipped.push(`${kind.toLowerCase()} ${r.name} (no permission to read its definition)`);
                 continue;
             }
-            await c.query(stripDefiner(String(sql))).catch((e) => skipped.push(`${kind.toLowerCase()} ${r.name}: ${e.message}`));
+            await c.query(retarget(stripDefiner(String(sql)), source, target)).catch((e) => skipped.push(`${kind.toLowerCase()} ${r.name}: ${e.message}`));
         }
         for (const r of await rows(c, `SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?`, [source])) {
             const [create] = await rows(c, `SHOW CREATE TRIGGER ${qi(source)}.${qi(String(r.name))}`);
-            await c.query(stripDefiner(String(create['SQL Original Statement']))).catch((e) => skipped.push(`trigger ${r.name}: ${e.message}`));
+            await c.query(retarget(stripDefiner(String(create['SQL Original Statement'])), source, target)).catch((e) => skipped.push(`trigger ${r.name}: ${e.message}`));
         }
         if (skipped.length)
             notes.push({ id: 'COPY_INCOMPLETE', severity: 'warning', title: `${skipped.length} routine(s) or trigger(s) could not be copied`, details: skipped });
@@ -222,14 +227,17 @@ async function readTable(c, db, table, mode) {
         const [r] = await rows(c, `SELECT COUNT(*) AS n FROM ${qi(db)}.${qi(table)}`);
         return { rows: Number(r.n), checksum: null };
     }
-    const cols = (await rows(c, `SELECT COLUMN_NAME c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY COLUMN_NAME`, [db, table])).map((r) => String(r.c));
+    const cols = await rows(c, `SELECT COLUMN_NAME c, DATA_TYPE t, CHARACTER_SET_NAME cs FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY COLUMN_NAME`, [db, table]);
     // Rows are hashed as JSON objects keyed by column name, so column order doesn't matter;
-    // summing two halves of each hash makes the result independent of row order.
-    const obj = `JSON_OBJECT(${cols.map((col) => `'${col.replace(/'/g, "''")}', ${qi(col)}`).join(', ')})`;
+    // summing two halves of each hash makes the result independent of row order. JSON can't
+    // hold binary strings, so binary and spatial values go in as hex.
+    const value = (r) => (BINARY_TYPES.test(String(r.t)) || r.cs === 'binary' ? `HEX(${qi(String(r.c))})` : qi(String(r.c)));
+    const obj = `JSON_OBJECT(${cols.map((r) => `'${String(r.c).replace(/'/g, "''")}', ${value(r)}`).join(', ')})`;
     const [r] = await rows(c, `SELECT COUNT(*) AS n, COALESCE(SUM(CAST(CONV(SUBSTRING(h, 1, 15), 16, 10) AS UNSIGNED)), 0) AS a, COALESCE(SUM(CAST(CONV(SUBSTRING(h, 16, 15), 16, 10) AS UNSIGNED)), 0) AS b
        FROM (SELECT MD5(${obj}) AS h FROM ${qi(db)}.${qi(table)}) x`);
     return { rows: Number(r.n), checksum: `${r.a}:${r.b}` };
 }
+const BINARY_TYPES = /^(binary|varbinary|tinyblob|blob|mediumblob|longblob|bit|geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geomcollection|geometrycollection)$/i;
 async function snapshotDb(url, mode, ignored) {
     const db = databaseOf(url);
     return withConn(url, async (c) => {
