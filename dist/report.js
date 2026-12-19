@@ -21,6 +21,8 @@ function copyLine(r) {
         bits.push('data not checked');
     return bits.join(', ');
 }
+/** A lock seen in one sample only was held for less than the poll interval. */
+const held = (ms, pollMs) => (ms < pollMs ? `<${fmtMs(pollMs)}` : `~${fmtMs(ms)}`);
 const growth = (p) => p.peakDbBytes - p.dbBytesBefore;
 const wal = (p) => (p.walBytes === null ? 'n/a' : fmtBytes(p.walBytes));
 export function toText(r) {
@@ -53,7 +55,7 @@ export function toText(r) {
     if (r.locks.length) {
         out.push('', `Blocking locks (sampled every ${r.thresholds.pollMs} ms):`);
         for (const l of r.locks.slice(0, 15))
-            out.push(`  ${l.phase.padEnd(10)} ${l.table}: ${l.mode}, ~${fmtMs(l.heldMs)}, blocks ${l.blocks}`);
+            out.push(`  ${l.phase.padEnd(10)} ${l.table}: ${l.mode}, ${held(l.heldMs, r.thresholds.pollMs)}, blocks ${l.blocks}`);
     }
     const traffic = r.phases.flatMap((p) => p.traffic.map((t) => ({ ...t, phase: p.label })));
     if (traffic.length) {
@@ -113,7 +115,7 @@ export function toMarkdown(r) {
     if (r.locks.length) {
         out.push(`<details><summary>Blocking locks (${r.locks.length})</summary>`, '', '| Step | Table | Lock | Held | Blocks |', '|---|---|---|---|---|');
         for (const l of r.locks.slice(0, 30))
-            out.push(`| ${md(l.phase)} | \`${md(l.table)}\` | ${l.mode} | ~${fmtMs(l.heldMs)} | ${l.blocks} |`);
+            out.push(`| ${md(l.phase)} | \`${md(l.table)}\` | ${l.mode} | ${held(l.heldMs, r.thresholds.pollMs)} | ${l.blocks} |`);
         out.push('', '</details>', '');
     }
     const traffic = r.phases.flatMap((p) => p.traffic.map((t) => ({ ...t, phase: p.label })));

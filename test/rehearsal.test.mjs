@@ -443,6 +443,7 @@ describe('current-app queries', () => {
   test('check queries are split on semicolons but not inside strings or dollar quotes', () => {
     const parts = splitSql(`SELECT 'a;b'; -- c;\nSELECT $x$ ; $x$; SELECT "we;ird" FROM t`);
     assert.deepEqual(parts.map((p) => p.sql), ["SELECT 'a;b'", 'SELECT $x$ ; $x$', 'SELECT "we;ird" FROM t']);
+    assert.deepEqual(splitSql("INSERT INTO t VALUES (E'it\\'s; fine'); SELECT 'a\\'; SELECT 2").map((p) => p.sql), ["INSERT INTO t VALUES (E'it\\'s; fine')", "SELECT 'a\\'", 'SELECT 2']);
     const named = parseCheckQueries('-- name: first\nSELECT 1;\nSELECT 2');
     assert.equal(named[0].name, 'first');
     assert.match(named[1].name, /^query 2/);
@@ -478,6 +479,43 @@ describe('one migration at a time', () => {
     assert.deepEqual(r.report.phases.map((p) => p.label), ['up #1', 'up #2', 'down #2', 'down #1', 'up again #1', 'up again #2']);
     assert.match(r.report.phases[0].output, /applied 001_tags/);
     assert.match(r.report.phases[1].output, /applied 002_tag_color/);
+  });
+});
+
+describe('regressions found by testing on a real project', () => {
+  test('SQL files run statement by statement, so CREATE INDEX CONCURRENTLY works', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('concurrently-up.sql'), '--down-file', fx('concurrently-down.sql')]);
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+  });
+
+  test('a failing statement is named in the error', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('broken-up.sql')]);
+    assert.equal(r.code, 1);
+    assert.ok(finding(r, 'UP_FAILED').details.length > 0);
+  });
+
+  test('one leaky rollback is blamed on its own migration only, not on older ones', async () => {
+    const r = await rehearse([
+      '--template', 'source',
+      '--up-file', fx('cascade1-up.sql'), '--up-file', fx('cascade2-up.sql'),
+      '--down-file', fx('cascade1-down.sql'), '--down-file', fx('cascade2-down.sql'),
+    ]);
+    assert.equal(r.code, 1);
+    const loss = r.report.findings.filter((f) => f.id === 'DOWN_DATA_LOSS');
+    assert.deepEqual(loss.map((f) => f.phase), ['down 2/2']);
+    assert.match(loss[0].details[0], /public\.orders: 6,000 rows before, 5,400 after/);
+    assert.deepEqual(r.report.findings.filter((f) => f.id === 'REAPPLY_DATA_DIFF').map((f) => f.phase), []);
+  });
+
+  test('a broken app query is reported once, by the migration that broke it', async () => {
+    const r = await rehearse([
+      '--template', 'source',
+      '--up-file', fx('rename-up.sql'), '--up-file', fx('cascade1-up.sql'),
+      '--down-file', fx('rename-down.sql'), '--down-file', fx('cascade1-down.sql'),
+      '--check-queries', fx('app-queries.sql'),
+    ]);
+    const broken = r.report.findings.filter((f) => f.id === 'APP_COMPAT_BROKEN');
+    assert.deepEqual(broken.map((f) => f.phase), ['up 1/2']);
   });
 });
 

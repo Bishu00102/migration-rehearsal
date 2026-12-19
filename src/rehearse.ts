@@ -89,6 +89,35 @@ function dataLines(diffs: DataDiff[]): string[] {
   );
 }
 
+/**
+ * Differences a step inherited rather than caused: they were already there before it ran
+ * (expected vs actual starting state), and the step left that table or object as it was.
+ * Without this, one leaky rollback would be blamed on every older migration too.
+ */
+export function withoutInherited(
+  sd: SchemaDiff,
+  dd: DataDiff[],
+  expectedStart: Snapshot,
+  actualStart: Snapshot,
+  end: Snapshot,
+): { sd: SchemaDiff; dd: DataDiff[]; dropped: number } {
+  const carried = diffSchema(expectedStart.schema, actualStart.schema);
+  const carriedKeys = new Set([...carried.added, ...carried.removed, ...carried.changed].map((x) => x.key));
+  const untouched = (key: string) => actualStart.schema[key]?.def === end.schema[key]?.def;
+  const keepSchema = (x: { key: string }) => !(carriedKeys.has(x.key) && untouched(x.key));
+  const carriedTables = new Set(diffData(expectedStart, actualStart, true).map((d) => d.table));
+  const same = (t: string) => actualStart.data[t]?.rows === end.data[t]?.rows && actualStart.data[t]?.checksum === end.data[t]?.checksum;
+  const out = {
+    sd: { added: sd.added.filter(keepSchema), removed: sd.removed.filter(keepSchema), changed: sd.changed.filter(keepSchema) },
+    dd: dd.filter((d) => !(carriedTables.has(d.table) && same(d.table))),
+    dropped: 0,
+  };
+  out.dropped = sd.added.length + sd.removed.length + sd.changed.length + dd.length - (out.sd.added.length + out.sd.removed.length + out.sd.changed.length + out.dd.length);
+  return { ...out, dropped: out.dropped };
+}
+
+const inheritedNote = 'This step started from a state that already differed (see the findings for newer migrations), so part of this may follow from that.';
+
 const STRENGTH: Record<string, number> = {
   AccessExclusiveLock: 4,
   ExclusiveLock: 3,
@@ -388,6 +417,9 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
           const r = await runCheck(c, q, o.checkMode, o.timeoutMs);
           const row = checkRows.find((x) => x.name === q.name)!;
           if (!r.ok) {
+            // Report each broken query once per direction: the first migration that broke it.
+            const id = kind === 'up' ? 'APP_COMPAT_BROKEN' : 'ROLLBACK_COMPAT_BROKEN';
+            if (findings.some((f) => f.id === id && f.title.includes(`"${q.name}"`))) continue;
             row.status = 'broken';
             row.detail ??= `${label}: ${r.error}`;
             findings.push({
@@ -539,7 +571,10 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
       if (!after) return finish();
       const target = snaps[i - 1];
       const file = fileOf(o, step.down!);
-      const sd = diffSchema(target.schema, after.schema);
+      // Expected state before this down: right after its up. Actual: whatever newer downs left.
+      const own = withoutInherited(diffSchema(target.schema, after.schema), diffData(target, after, o.data === 'checksum'), snaps[i], downFrom, after);
+      const carried = !isEmptyDiff(diffSchema(snaps[i].schema, downFrom.schema)) || diffData(snaps[i], downFrom, true).length > 0;
+      const sd = own.sd;
       if (!isEmptyDiff(sd)) {
         findings.push({
           id: 'DOWN_SCHEMA_DRIFT',
@@ -547,10 +582,10 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
           phase: label,
           file,
           title: single ? '"down" did not restore the original schema' : `"${label}" (${step.name}) did not restore the schema from before that migration`,
-          details: schemaLines(sd, 'left behind after down', 'missing after down'),
+          details: [...schemaLines(sd, 'left behind after down', 'missing after down'), ...(carried ? [inheritedNote] : [])],
         });
       }
-      const dd = diffData(target, after, o.data === 'checksum');
+      const dd = own.dd;
       if (dd.length) {
         findings.push({
           id: 'DOWN_DATA_LOSS',
@@ -558,7 +593,7 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
           phase: label,
           file,
           title: single ? '"down" did not restore the original data' : `"${label}" (${step.name}) did not restore the data from before that migration`,
-          details: [...dataLines(dd), 'Rolling back in production would lose or alter this data.'],
+          details: [...dataLines(dd), 'Rolling back in production would lose or alter this data.', ...(carried ? [inheritedNote] : [])],
         });
       }
       if (i === 1) await runChecks(label, 'down');
@@ -574,7 +609,10 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
       const { after } = await runPhase(ctx, 'reapply', i, step.name, step.up, label, prev);
       if (!after) return finish();
       const file = fileOf(o, step.up);
-      const rs = diffSchema(snaps[i].schema, after.schema);
+      // Expected state before this up: as before the first run of it. Actual: prev.
+      const own = withoutInherited(diffSchema(snaps[i].schema, after.schema), diffData(snaps[i], after, o.data === 'checksum'), snaps[i - 1], prev, after);
+      const carried = !isEmptyDiff(diffSchema(snaps[i - 1].schema, prev.schema)) || diffData(snaps[i - 1], prev, true).length > 0;
+      const rs = own.sd;
       if (!isEmptyDiff(rs)) {
         findings.push({
           id: 'REAPPLY_SCHEMA_DRIFT',
@@ -582,10 +620,10 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
           phase: label,
           file,
           title: single ? 'Running "up" again after "down" gave a different schema than the first "up"' : `"${label}" (${step.name}) gave a different schema than the first time`,
-          details: schemaLines(rs, 'only after the second up', 'only after the first up'),
+          details: [...schemaLines(rs, 'only after the second up', 'only after the first up'), ...(carried ? [inheritedNote] : [])],
         });
       }
-      const rd = diffData(snaps[i], after, o.data === 'checksum');
+      const rd = own.dd;
       if (rd.length) {
         findings.push({
           id: 'REAPPLY_DATA_DIFF',
@@ -593,7 +631,7 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
           phase: label,
           file,
           title: single ? 'Running "up" again after "down" gave different data than the first "up"' : `"${label}" (${step.name}) gave different data than the first time`,
-          details: [...dataLines(rd), 'Fine if the migration stamps times or random IDs; otherwise it may not be repeatable.'],
+          details: [...dataLines(rd), carried ? inheritedNote : 'Fine if the migration stamps times or random IDs; otherwise it may not be repeatable.'],
         });
       }
       prev = after;

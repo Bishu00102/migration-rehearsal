@@ -48,10 +48,15 @@ export class Traffic {
 
   private async loop(c: pg.Client, tables: string[], worker: number) {
     let n = worker;
+    // Writes are spread evenly (every 1/ratio-th query) rather than at random, so even a
+    // short step sees both reads and writes. Workers are staggered so their writes don't line up.
+    const r = this.o.writeRatio;
+    let q = r > 0 ? Math.max(0, Math.ceil(1 / r) - 1 - worker) : 0;
     while (this.running) {
       const table = tables[n++ % tables.length];
       const s = this.stats.get(table)!;
-      const write = Math.random() < this.o.writeRatio;
+      const write = r > 0 && Math.floor((q + 1) * r) > Math.floor(q * r);
+      q++;
       const sql = write
         ? `BEGIN; LOCK TABLE ${qualified(table)} IN ROW EXCLUSIVE MODE; COMMIT;`
         : `SELECT * FROM ${qualified(table)} LIMIT 1`;
