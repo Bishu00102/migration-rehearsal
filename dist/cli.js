@@ -11,28 +11,46 @@ function write(file, content) {
     writeFileSync(file, content);
 }
 async function cacheCommand(args) {
-    const { listCaches, clearCaches } = await import('./cache.js');
-    const { values, positionals } = parseArgs({ args, options: { server: { type: 'string' } }, allowPositionals: true });
-    const server = values.server ?? process.env.REHEARSAL_SERVER_URL;
-    if (!server) {
-        process.stderr.write('migration-rehearsal cache: give --server or REHEARSAL_SERVER_URL\n');
+    const usage = 'Usage: migration-rehearsal cache list|clear --server <url>\n';
+    let values;
+    let positionals;
+    try {
+        ({ values, positionals } = parseArgs({ args, options: { server: { type: 'string' } }, allowPositionals: true }));
+    }
+    catch (err) {
+        process.stderr.write(`migration-rehearsal cache: ${err.message}\n${usage}`);
         return 2;
     }
-    if (positionals[0] === 'list') {
-        const rows = await listCaches(server);
-        if (!rows.length)
-            process.stdout.write('No cached copies.\n');
-        for (const r of rows)
-            process.stdout.write(`${r.name}  ${r.size}  built ${r.created}  ${r.label}\n`);
+    const action = positionals[0];
+    if (action !== 'list' && action !== 'clear') {
+        process.stderr.write(usage);
+        return 2;
+    }
+    const server = values.server ?? process.env.REHEARSAL_SERVER_URL;
+    if (!server) {
+        process.stderr.write(`migration-rehearsal cache: give --server or REHEARSAL_SERVER_URL\n${usage}`);
+        return 2;
+    }
+    const { listCaches, clearCaches } = await import('./cache.js');
+    const { redact } = await import('./db.js');
+    try {
+        if (action === 'list') {
+            const rows = await listCaches(server);
+            if (!rows.length)
+                process.stdout.write('No cached copies.\n');
+            for (const r of rows)
+                process.stdout.write(`${r.name}  ${r.size}  built ${r.created}  ${r.label}\n`);
+        }
+        else {
+            const n = await clearCaches(server);
+            process.stdout.write(`Dropped ${n} cached cop${n === 1 ? 'y' : 'ies'}.\n`);
+        }
         return 0;
     }
-    if (positionals[0] === 'clear') {
-        const n = await clearCaches(server);
-        process.stdout.write(`Dropped ${n} cached cop${n === 1 ? 'y' : 'ies'}.\n`);
-        return 0;
+    catch (err) {
+        process.stderr.write(`migration-rehearsal cache: could not ${action} cached copies on ${redact(server)}: ${err.message}\n`);
+        return 2;
     }
-    process.stderr.write('Usage: migration-rehearsal cache list|clear --server <url>\n');
-    return 2;
 }
 async function main() {
     const argv = process.argv.slice(2);
