@@ -122,7 +122,11 @@ async function restoreDump(file: string, targetUrl: string, verbose: boolean): P
     : await run('psql', ['-X', '-q', '-v', 'ON_ERROR_STOP=1', '--dbname', targetUrl, '-f', file], { echo: verbose });
   if (result.code !== 0) {
     const tool = custom ? 'pg_restore' : 'psql';
-    const hint = result.code === null && /ENOENT/.test(result.output) ? ` (is ${tool} installed and on PATH?)` : '';
+    let hint = '';
+    if (result.code === null && /ENOENT/.test(result.output)) hint = ` (is ${tool} installed and on PATH?)`;
+    else if (/unrecognized configuration parameter/.test(result.output)) {
+      hint = ' (the dump was probably made by a newer pg_dump than this server; use a server at least as new as the pg_dump that made it)';
+    }
     throw new Error(`Restoring ${file} with ${tool} failed${hint}:\n${result.output.trim().slice(-4000)}`);
   }
 }

@@ -154,7 +154,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17
         env: { POSTGRES_PASSWORD: pw }
         ports: ['5432:5432']
         options: --health-cmd pg_isready --health-interval 2s --health-retries 30
