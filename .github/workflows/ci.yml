@@ -111,7 +111,7 @@ jobs:
           grep -q 'did not restore the original schema' "${{ steps.leaky.outputs.report-markdown }}"
           test "${{ steps.rename.outputs.verdict }}" = fail
           node -e '
-            const r = require(process.argv[1]); const s = require(process.argv[2]);
+            const fs = require("fs"); const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); const s = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
             const ids = r.findings.map((f) => f.id);
             for (const id of ["APP_COMPAT_BROKEN", "RISK_RENAME"]) if (!ids.includes(id)) throw new Error(id + " missing: " + ids);
             if (!r.phases.some((p) => p.traffic.length)) throw new Error("no traffic recorded");
