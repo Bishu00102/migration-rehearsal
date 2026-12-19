@@ -481,6 +481,43 @@ describe('one migration at a time', () => {
   });
 });
 
+describe('regressions found by testing on a real project', () => {
+  test('SQL files run statement by statement, so CREATE INDEX CONCURRENTLY works', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('concurrently-up.sql'), '--down-file', fx('concurrently-down.sql')]);
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+  });
+
+  test('a failing statement is named in the error', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('broken-up.sql')]);
+    assert.equal(r.code, 1);
+    assert.ok(finding(r, 'UP_FAILED').details.length > 0);
+  });
+
+  test('one leaky rollback is blamed on its own migration only, not on older ones', async () => {
+    const r = await rehearse([
+      '--template', 'source',
+      '--up-file', fx('cascade1-up.sql'), '--up-file', fx('cascade2-up.sql'),
+      '--down-file', fx('cascade1-down.sql'), '--down-file', fx('cascade2-down.sql'),
+    ]);
+    assert.equal(r.code, 1);
+    const loss = r.report.findings.filter((f) => f.id === 'DOWN_DATA_LOSS');
+    assert.deepEqual(loss.map((f) => f.phase), ['down 2/2']);
+    assert.match(loss[0].details[0], /public\.orders: 6,000 rows before, 5,400 after/);
+    assert.deepEqual(r.report.findings.filter((f) => f.id === 'REAPPLY_DATA_DIFF').map((f) => f.phase), []);
+  });
+
+  test('a broken app query is reported once, by the migration that broke it', async () => {
+    const r = await rehearse([
+      '--template', 'source',
+      '--up-file', fx('rename-up.sql'), '--up-file', fx('cascade1-up.sql'),
+      '--down-file', fx('rename-down.sql'), '--down-file', fx('cascade1-down.sql'),
+      '--check-queries', fx('app-queries.sql'),
+    ]);
+    const broken = r.report.findings.filter((f) => f.id === 'APP_COMPAT_BROKEN');
+    assert.deepEqual(broken.map((f) => f.phase), ['up 1/2']);
+  });
+});
+
 describe('config file, presets and SARIF', () => {
   test('options can come from rehearsal.yml; the command line wins', async () => {
     const dir = mkdtempSync(join(out, 'cfg-'));
