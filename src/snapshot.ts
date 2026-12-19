@@ -33,7 +33,7 @@ export const DEFAULT_IGNORED_TABLES = [
 ];
 
 // Schemas that belong to Postgres itself.
-const NS_FILTER = `n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'`;
+export const NS_FILTER = `n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'`;
 
 // Objects created by an extension belong to the extension, not to your migrations.
 const notFromExtension = (catalog: string, oidExpr: string) =>

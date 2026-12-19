@@ -21,6 +21,15 @@ inputs:
   from-url:
     description: Copy this database (a replica or masked copy) as the source.
     required: false
+  sample:
+    description: Copy only this percentage of each big table (with template or from-url), and estimate times for the full data.
+    required: false
+  mask:
+    description: Mask personal data before migrations run. true or false.
+    required: false
+  cache:
+    description: Keep the prepared copy on the server and reuse it in later runs on the same server. true or false.
+    required: false
   preset:
     description: Ready-made commands for a migration tool (knex, rails, node-pg-migrate, alembic, golang-migrate, goose, django, prisma, flyway).
     required: false
@@ -125,6 +134,9 @@ runs:
         IN_TEMPLATE: ${{ inputs.template }}
         IN_DUMP: ${{ inputs.dump }}
         IN_FROM_URL: ${{ inputs.from-url }}
+        IN_SAMPLE: ${{ inputs.sample }}
+        IN_MASK: ${{ inputs.mask }}
+        IN_CACHE: ${{ inputs.cache }}
         IN_PRESET: ${{ inputs.preset }}
         IN_EACH: ${{ inputs.each }}
         IN_UP: ${{ inputs.up }}
@@ -161,6 +173,9 @@ runs:
         add --template "$IN_TEMPLATE"
         add --dump "$IN_DUMP"
         add --from-url "$IN_FROM_URL"
+        add --sample "$IN_SAMPLE"
+        flag --mask "$IN_MASK"
+        flag --cache "$IN_CACHE"
         add --preset "$IN_PRESET"
         flag --each "$IN_EACH"
         add --up "$IN_UP"

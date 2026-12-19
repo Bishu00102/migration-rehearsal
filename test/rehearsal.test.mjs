@@ -11,6 +11,7 @@ import { mergeLocks } from '../dist/rehearse.js';
 import { parse } from '../dist/args.js';
 import { parseCheckQueries, splitSql } from '../dist/checks.js';
 import { parseBytes } from '../dist/format.js';
+import { maskExpression, planMasks } from '../dist/mask.js';
 import { writeFileSync } from 'node:fs';
 import { startPostgres } from './pg-server.mjs';
 
@@ -219,6 +220,123 @@ describe('rehearsing migrations', () => {
     const r = await rehearse(['--dump', dump, '--up-file', fx('good-up.sql'), '--down-file', fx('good-down.sql')]);
     assert.equal(r.code, 0, r.stdout + r.stderr);
     assert.equal(r.report.rows, 8000);
+  });
+});
+
+describe('masking, caching and sampling', () => {
+  const maskUp = ['--up', 'node test/fixtures/assert-masked.mjs', '--down', 'node test/fixtures/apply.mjs test/fixtures/drop-masked-ok.sql'];
+
+  test('default mask rules pick personal columns and leave others alone', () => {
+    const col = (table, column, type = 'text') => ({ table, column, type, notNull: false, generated: false });
+    const plan = planMasks(
+      [col('public.users', 'email'), col('public.users', 'name'), col('public.products', 'name'), col('public.users', 'phone_number'),
+       col('public.users', 'password_hash'), col('public.users', 'birth_date', 'date'), col('public.users', 'last_ip', 'inet'), col('public.orders', 'amount', 'numeric(10,2)'),
+       col('public.users', 'notes')],
+      { defaults: true, columns: { 'users.notes': 'redact', 'public.users.phone_number': 'keep' }, salt: 's' },
+    );
+    assert.deepEqual(plan.map((m) => `${m.table}.${m.column}=${m.strategy}`), [
+      'public.users.email=email', 'public.users.name=name', 'public.users.password_hash=hash',
+      'public.users.birth_date=date', 'public.users.last_ip=ip', 'public.users.notes=redact',
+    ]);
+  });
+
+  test('masks are deterministic and keep 100,000 distinct phone numbers distinct', async () => {
+    const phone = maskExpression('v', 'text', 'phone', 'salt');
+    const [r] = await sql('postgres', `SELECT count(DISTINCT ${phone})::int AS n, max(length(${phone}))::int AS len,
+      bool_and(${phone} = ${phone}) AS same FROM (SELECT '+44 20 7946 ' || g AS v FROM generate_series(1, 100000) g) t`);
+    assert.deepEqual(r, { n: 100000, len: 15, same: true });
+    const [n] = await sql('postgres', `SELECT ${maskExpression('NULL::text', 'text', 'email', 's')} AS e`);
+    assert.equal(n.e, null);
+  });
+
+  test('--mask masks personal data in the copy before the migration runs, keeping values unique', async () => {
+    const r = await rehearse(['--template', 'source', '--mask', ...maskUp]);
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(r.report.copy.masked, true);
+    const m = finding(r, 'MASKED');
+    assert.ok(m.details.includes('public.users.email: email'), m.details.join());
+    assert.ok(m.details.includes('public.users.name: name'), m.details.join());
+    // The source itself is untouched.
+    assert.equal((await sql('source', "SELECT count(*)::int AS n FROM users WHERE email LIKE '%@example.test'"))[0].n, 2000);
+  });
+
+  test('without --mask the copy has the real data', async () => {
+    const r = await rehearse(['--template', 'source', ...maskUp]);
+    assert.equal(r.code, 1);
+    assert.match(r.report.phases[0].output, /not masked/);
+  });
+
+  test('--cache builds a reusable copy once, then reuses it; cache list and clear manage it', async () => {
+    const first = await rehearse(['--template', 'source', '--mask', '--cache', ...maskUp]);
+    assert.equal(first.code, 0, first.stdout + first.stderr);
+    assert.equal(first.report.copy.cached, 'built');
+    const second = await rehearse(['--template', 'source', '--mask', '--cache', ...maskUp]);
+    assert.equal(second.code, 0, second.stdout + second.stderr);
+    assert.equal(second.report.copy.cached, 'hit');
+    assert.match(second.stderr, /Using the cached copy rehearsal_cache_/);
+    assert.ok(finding(second, 'MASKED'));
+    const refreshed = await rehearse(['--template', 'source', '--mask', '--cache', '--cache-refresh', ...maskUp]);
+    assert.equal(refreshed.report.copy.cached, 'built');
+
+    const env = { ...process.env, REHEARSAL_SERVER_URL: server.url };
+    const list = spawnSync(process.execPath, [cli, 'cache', 'list'], { env, encoding: 'utf8' });
+    assert.equal(list.status, 0, list.stderr);
+    assert.match(list.stdout, /rehearsal_cache_\w+ .*copy of database "source", masked/);
+    const clear = spawnSync(process.execPath, [cli, 'cache', 'clear'], { env, encoding: 'utf8' });
+    assert.match(clear.stdout, /Dropped 1 cached copy/);
+    assert.deepEqual(await leftoverScratch(), []);
+  });
+
+  test('--sample copies part of each big table, keeps foreign keys intact, and estimates full-size times', async (t) => {
+    const major = (cmd) => Number((spawnSync(cmd, ['--version'], { encoding: 'utf8' }).stdout ?? '').match(/(\d+)\./)?.[1] ?? 0);
+    const serverMajor = Math.floor(Number((await sql('postgres', 'SHOW server_version_num'))[0].server_version_num) / 10000);
+    if (major('pg_dump') < serverMajor || major('pg_restore') < serverMajor) {
+      t.skip(`needs pg_dump and pg_restore ${serverMajor}+ on PATH`);
+      return;
+    }
+    const r = await rehearse(['--template', 'source', '--sample', '20', '--sample-min-rows', '100', '--mask',
+      '--up-file', fx('good-up.sql'), '--down-file', fx('good-down.sql')]);
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(r.report.copy.sampledPercent, 20);
+    assert.ok(r.report.rows > 300 && r.report.rows < 4000, `copied ${r.report.rows} rows`);
+    assert.ok(r.report.estimate.factor > 2, JSON.stringify(r.report.estimate));
+    assert.match(finding(r, 'SAMPLED').title, /20% sample/);
+    assert.ok(finding(r, 'MASKED'));
+    assert.match(r.stdout, /Estimated on the full data/);
+    // Same seed, same sample.
+    const again = await rehearse(['--template', 'source', '--sample', '20', '--sample-min-rows', '100', '--up-file', fx('good-up.sql')]);
+    assert.equal(again.report.rows, r.report.rows);
+
+    // Partitioned and inherited tables: each table's own rows only, and foreign keys into a
+    // partitioned table still hold after sampling.
+    await sql('postgres', 'DROP DATABASE IF EXISTS parts');
+    await sql('postgres', 'CREATE DATABASE parts');
+    await sql('parts', `
+      CREATE TABLE accounts (id int PRIMARY KEY, label text) PARTITION BY RANGE (id);
+      CREATE TABLE accounts_a PARTITION OF accounts FOR VALUES FROM (1) TO (1501);
+      CREATE TABLE accounts_b PARTITION OF accounts FOR VALUES FROM (1501) TO (3001);
+      INSERT INTO accounts SELECT g, 'a' || g FROM generate_series(1, 3000) g;
+      CREATE TABLE events (id serial PRIMARY KEY, account_id int NOT NULL REFERENCES accounts (id));
+      INSERT INTO events (account_id) SELECT 1 + g % 3000 FROM generate_series(1, 6000) g;
+      CREATE TABLE base_log (id int, note text);
+      CREATE TABLE child_log () INHERITS (base_log);
+      INSERT INTO base_log SELECT g, 'base' FROM generate_series(1, 500) g;
+      INSERT INTO child_log SELECT g, 'child' FROM generate_series(1, 500) g;
+      ANALYZE;`);
+    const p = await rehearse(['--template', 'parts', '--sample', '30', '--sample-min-rows', '100', '--keep', '--up-file', fx('m1-up.sql'), '--down-file', fx('m1-down.sql')]);
+    assert.equal(p.code, 0, p.stdout + p.stderr);
+    const db = p.report.scratchDatabase;
+    try {
+      const [c] = await sql(db, `SELECT (SELECT count(*) FROM ONLY base_log)::int AS base, (SELECT count(*) FROM child_log)::int AS child,
+        (SELECT count(*) FROM base_log WHERE note = 'child')::int AS child_via_base,
+        (SELECT count(*) FROM events e WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = e.account_id))::int AS orphans`);
+      assert.ok(c.base > 0 && c.base < 500, JSON.stringify(c));
+      assert.equal(c.child_via_base, c.child, JSON.stringify(c));
+      assert.equal(c.orphans, 0);
+    } finally {
+      await sql('postgres', `DROP DATABASE "${db}" WITH (FORCE)`);
+      await sql('postgres', 'DROP DATABASE parts WITH (FORCE)');
+    }
   });
 });
 

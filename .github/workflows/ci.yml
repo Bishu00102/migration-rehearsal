@@ -103,6 +103,18 @@ jobs:
             --hint-min-rows
             1000
 
+      - name: Rehearse on a masked 10% sample
+        id: sample
+        uses: ./
+        with:
+          server-url: postgres://postgres:pw@localhost:5432/postgres
+          template: shop
+          sample: '10'
+          mask: 'true'
+          up-file: test/fixtures/good-up.sql
+          down-file: test/fixtures/good-down.sql
+          comment-key: sample
+
       - name: Check the verdicts
         run: |
           echo "good: ${{ steps.good.outputs.verdict }}, leaky: ${{ steps.leaky.outputs.verdict }}"
@@ -117,5 +129,12 @@ jobs:
             if (!r.phases.some((p) => p.traffic.length)) throw new Error("no traffic recorded");
             if (s.version !== "2.1.0" || !s.runs[0].results.some((x) => x.ruleId === "APP_COMPAT_BROKEN")) throw new Error("bad SARIF");
           ' "${{ steps.rename.outputs.report-json }}" "${{ steps.rename.outputs.report-sarif }}"
+          test "${{ steps.sample.outputs.verdict }}" = pass
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            if (r.copy.sampledPercent !== 10 || !r.copy.masked) throw new Error("not sampled and masked: " + JSON.stringify(r.copy));
+            if (!(r.rows > 2000 && r.rows < 9000)) throw new Error("unexpected sample size " + r.rows);
+            if (!r.estimate) throw new Error("no estimate");
+          ' "${{ steps.sample.outputs.report-json }}"
           left=$(psql -Atc "SELECT count(*) FROM pg_database WHERE datname LIKE 'rehearsal\_%'")
           test "$left" = 0

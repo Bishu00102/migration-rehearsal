@@ -127,6 +127,18 @@ migration-rehearsal --server "$SCRATCH_URL" --from-url "$REPLICA_URL" \
   --up-file migrations/0042_up.sql --down-file migrations/0042_down.sql
 ```
 
+### Sample, mask and cache
+
+```bash
+# A masked 5% sample of a replica, kept on the scratch server for the next run
+migration-rehearsal --server "$SCRATCH_URL" --from-url "$REPLICA_URL" \
+  --sample 5 --mask --cache --preset rails
+```
+
+- `--sample <percent>` copies that share of every table with at least `--sample-min-rows` (10,000) rows, and smaller tables whole. Sampled rows whose foreign-key parent was not sampled are dropped, so constraints still hold. The report scales times and locks up to the full size, and fails with `LONG_LOCK_ESTIMATED` when a scaled lock goes over `--max-lock`. The same `--sample-seed` gives the same sample. Needs `pg_dump` and `pg_restore`, at least as new as the source server.
+- `--mask` replaces personal data before any migration runs. With `--from-url` or `--sample`, masks run inside the source's `SELECT`, so unmasked rows never leave it. Otherwise the copy is masked in place. Masks are deterministic: the same value always gets the same mask, so unique constraints and joins keep working. The default rules cover emails, phone numbers, names (person-like tables only for a bare `name`), street addresses, IP addresses, birth dates, and secrets such as passwords, tokens, API keys, SSNs, IBANs and card numbers. Add or override a column with `--mask-column public.users.notes=redact`, or turn a default off with `=keep`. The report lists every masked column. JSON columns and free text are not scanned.
+- `--cache` keeps the prepared copy on `--server` as `rehearsal_cache_<hash>`, and the next run clones it in seconds. A copy is reused for `--cache-ttl` hours (24) while the source, sample and mask settings stay the same. `--cache-refresh` rebuilds it. `migration-rehearsal cache list` and `cache clear` show and drop cached copies.
+
 Your commands get the scratch database in `DATABASE_URL`, `REHEARSAL_DATABASE_URL`, `JDBC_DATABASE_URL`, `FLYWAY_URL` / `FLYWAY_USER` / `FLYWAY_PASSWORD` and `PGHOST` / `PGPORT` / `PGUSER` / `PGPASSWORD` / `PGDATABASE`. In a command, `{url}`, `{jdbc_url}`, `{host}`, `{port}`, `{user}`, `{password}`, `{database}` and `{dir}` (`--migrations-dir`) are filled in, and `{steps}` is how many migrations `up` applied, so `down` can roll back exactly those. If your tool reads another variable, add `--url-env NAME`.
 
 Without a down step, only `up` is checked: errors, locks, rewrites, cost, hints and app queries.
@@ -208,6 +220,9 @@ reapply: true
 --template <db>         Source: copy a database on that server
 --dump <file>           Source: restore a pg_dump file
 --from-url <url>        Source: pg_dump this database first
+--sample <percent>      Copy a sample of big tables (--sample-seed, --sample-min-rows)
+--mask                  Mask personal data (--mask-column t.c=how, --mask-salt)
+--cache                 Reuse a prepared copy (--cache-refresh, --cache-ttl <hours>)
 --preset <tool>         Commands for knex, rails, node-pg-migrate, alembic, golang-migrate, goose, django, prisma, flyway
 --up <cmd> | --up-file <file>...       Applies the migrations
 --down <cmd> | --down-file <file>...   Rolls them back (optional)
@@ -275,7 +290,7 @@ jobs:
           comment: true
 ```
 
-Inputs mirror the CLI options: `config`, `template`, `dump`, `from-url`, `preset`, `each`, `up`, `up-file`, `down`, `down-file` (several files one per line), `step-up`, `step-down`, `reapply`, `data`, `max-lock`, `max-statement`, `max-wal`, `max-disk-growth`, `check-queries`, `traffic`, `ignore-tables`, `url-env`, `working-directory`, `fail-on`, and `args` for any other option, one per line. Options you leave out come from `rehearsal.yml` if there is one.
+Inputs mirror the CLI options: `config`, `template`, `dump`, `from-url`, `sample`, `mask`, `cache`, `preset`, `each`, `up`, `up-file`, `down`, `down-file` (several files one per line), `step-up`, `step-down`, `reapply`, `data`, `max-lock`, `max-statement`, `max-wal`, `max-disk-growth`, `check-queries`, `traffic`, `ignore-tables`, `url-env`, `working-directory`, `fail-on`, and `args` for any other option, one per line. Options you leave out come from `rehearsal.yml` if there is one.
 
 - `comment: true` posts the report on the pull request and updates the same comment later. Give each rehearsal in a workflow its own `comment-key`.
 - Outputs: `verdict` (`pass` or `fail`), `report-json`, `report-markdown` and `report-sarif`. To see findings in the Security tab, upload the SARIF:
@@ -289,7 +304,7 @@ Inputs mirror the CLI options: `config`, `template`, `dump`, `from-url`, `preset
 
 ## How it works
 
-1. **Copy.** It creates `rehearsal_<time>_<random>` on `--server`, with `CREATE DATABASE … TEMPLATE`, `pg_restore`/`psql`, or `pg_dump` then restore.
+1. **Copy.** It creates `rehearsal_<time>_<random>` on `--server`, with `CREATE DATABASE … TEMPLATE`, `pg_restore`/`psql`, or `pg_dump` then restore. When sampling, it restores the schema without indexes, streams rows with `COPY (SELECT … TABLESAMPLE BERNOULLI …)`, applies masks inside that `SELECT`, removes orphaned rows, then creates indexes and constraints and sets sequences.
 2. **Snapshot.** It reads the schema from the system catalogs, and a row count plus an order-independent fingerprint of every table's rows. Rows are hashed through `to_jsonb`, so a column that is dropped and re-added in a different position still matches if its data survived.
 3. **Run and watch.** While each step runs, a second connection samples `pg_locks` and `pg_stat_activity` every 50 ms. It records locks that block reads (`ACCESS EXCLUSIVE`) or writes (`EXCLUSIVE`, `SHARE ROW EXCLUSIVE`, `SHARE`) and how long each was held, plus how long statements ran. It also reads the WAL position before and after, samples the database size for the peak, and with `--traffic` runs app-like queries alongside.
 4. **Compare.** It compares start against after `down`, and after the first `up` against after the second, per migration. Storage file numbers before and after show which tables and indexes were rewritten. Check queries are planned at each point.
@@ -300,7 +315,8 @@ Inputs mirror the CLI options: `config`, `template`, `dump`, `from-url`, `preset
 - **Postgres only** for now. MySQL is the next candidate.
 - **Traffic is simulated.** Without `--traffic`, lock times are measured on an idle copy. Even with it, production has long-running queries a migration must wait behind before it gets its lock, and everything queues behind it meanwhile. Treat the times as a floor and keep `--max-lock` well under your app's timeouts.
 - **Hardware matters.** Run it on a server sized like production to get comparable times.
-- **It doesn't mask data.** Use a masked snapshot, or a replica you are allowed to copy. Personal data should not end up on CI runners.
+- **Masking is rule-based.** `--mask` catches columns by name and type. It can't find personal data inside JSON or free text, so check the list in the report, add `--mask-column` rules, and prefer an already-masked snapshot when you have one. Personal data should not end up on CI runners.
+- **Estimates from a sample are rough.** They assume time grows linearly with rows. Index builds grow a little faster, and a sample has no hot spots or bloat.
 - **Sampling.** Locks shorter than the poll interval (`--poll`, 50 ms) may not appear; they're also too short to matter.
 - **Checksums read every row.** On very large tables use `--data count`, or `--data off` for schema only.
 - **WAL and disk are for the database being rehearsed.** If other databases on the same server are busy, their WAL is counted too. Use a quiet server.
