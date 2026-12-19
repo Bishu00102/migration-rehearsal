@@ -1,5 +1,5 @@
 name: Migration Rehearsal
-description: Rehearse Postgres migrations on a copy of real data. Catches broken rollbacks, lost data and long table locks before production does.
+description: Rehearse Postgres migrations on a copy of real data. Catches broken rollbacks, lost data, long locks and app-breaking changes before production does.
 author: Bishu00102
 branding:
   icon: database
@@ -9,6 +9,9 @@ inputs:
   server-url:
     description: Postgres server for the throwaway database, e.g. a service container. The user must be allowed to CREATE DATABASE.
     required: true
+  config:
+    description: Path to a rehearsal.yml with the options. Found automatically in working-directory.
+    required: false
   template:
     description: Copy this database, already on the server, as the source.
     required: false
@@ -16,44 +19,80 @@ inputs:
     description: Restore this pg_dump file as the source.
     required: false
   from-url:
-    description: pg_dump this database (a replica or masked copy) as the source.
+    description: Copy this database (a replica or masked copy) as the source.
     required: false
+  preset:
+    description: Ready-made commands for a migration tool (knex, rails, node-pg-migrate, alembic, golang-migrate, goose, django, prisma, flyway).
+    required: false
+  each:
+    description: Rehearse one migration at a time. true or false.
+    default: 'false'
   up:
     description: Shell command that applies pending migrations. It gets the scratch database as DATABASE_URL and PG* variables.
     required: false
   up-file:
-    description: SQL file to run as the up migration instead of a command.
+    description: SQL file(s) to run as up migrations, one per line, in order.
     required: false
   down:
     description: Shell command that rolls the migrations back.
     required: false
   down-file:
-    description: SQL file to run as the down migration instead of a command.
+    description: SQL file(s) to run as down migrations, one per line, in the same order as up-file.
+    required: false
+  step-up:
+    description: Command that applies the next migration only (one at a time).
+    required: false
+  step-down:
+    description: Command that rolls back the latest migration only.
     required: false
   reapply:
-    description: Run up again after down and compare. true or false.
-    default: 'true'
+    description: Run up again after down and compare. true (default) or false.
+    required: false
   data:
-    description: checksum, count or off.
-    default: checksum
+    description: checksum (default), count or off.
+    required: false
   max-lock:
-    description: Fail if a table is locked against reads or writes for longer than this many milliseconds.
-    default: '5000'
+    description: Fail if a table is locked against reads or writes for longer than this many milliseconds. Default 5000.
+    required: false
   max-statement:
-    description: Fail if one statement runs longer than this many milliseconds. 0 turns it off.
-    default: '0'
+    description: Fail if one statement runs longer than this many milliseconds. Default off.
+    required: false
+  max-wal:
+    description: Fail if a step writes more WAL than this, e.g. 2GB.
+    required: false
+  max-disk-growth:
+    description: Fail if a step needs more extra disk than this at its peak, e.g. 10GB.
+    required: false
+  check-queries:
+    description: File with the queries your deployed app runs; they must keep working.
+    required: false
+  traffic:
+    description: Simulate app traffic during each step. true or false.
+    default: 'false'
   ignore-tables:
     description: Tables to skip, one per line, as name or schema.name.
     required: false
   url-env:
     description: Extra environment variable names to set to the scratch database URL, one per line.
     required: false
+  args:
+    description: Any other command-line options, one per line (e.g. "--traffic-timeout" on one line, "1000" on the next).
+    required: false
   working-directory:
     description: Where to run the migration commands.
     default: .
   fail-on:
-    description: error or warning.
-    default: error
+    description: error (default) or warning.
+    required: false
+  comment:
+    description: Post the report as a comment on the pull request, and update that same comment on later runs. Needs pull-requests write permission.
+    default: 'false'
+  comment-key:
+    description: Tells several rehearsals in one PR apart, each with its own comment.
+    default: default
+  github-token:
+    description: Token for posting the comment.
+    default: ${{ github.token }}
 
 outputs:
   verdict:
@@ -63,8 +102,11 @@ outputs:
     description: Path to the JSON report.
     value: ${{ steps.rehearse.outputs.report-json }}
   report-markdown:
-    description: Path to the Markdown report, ready for a PR comment.
+    description: Path to the Markdown report.
     value: ${{ steps.rehearse.outputs.report-markdown }}
+  report-sarif:
+    description: Path to the SARIF report, for github/codeql-action/upload-sarif.
+    value: ${{ steps.rehearse.outputs.report-sarif }}
 
 runs:
   using: composite
@@ -79,38 +121,68 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         IN_SERVER: ${{ inputs.server-url }}
+        IN_CONFIG: ${{ inputs.config }}
         IN_TEMPLATE: ${{ inputs.template }}
         IN_DUMP: ${{ inputs.dump }}
         IN_FROM_URL: ${{ inputs.from-url }}
+        IN_PRESET: ${{ inputs.preset }}
+        IN_EACH: ${{ inputs.each }}
         IN_UP: ${{ inputs.up }}
         IN_UP_FILE: ${{ inputs.up-file }}
         IN_DOWN: ${{ inputs.down }}
         IN_DOWN_FILE: ${{ inputs.down-file }}
+        IN_STEP_UP: ${{ inputs.step-up }}
+        IN_STEP_DOWN: ${{ inputs.step-down }}
         IN_REAPPLY: ${{ inputs.reapply }}
         IN_DATA: ${{ inputs.data }}
         IN_MAX_LOCK: ${{ inputs.max-lock }}
         IN_MAX_STATEMENT: ${{ inputs.max-statement }}
+        IN_MAX_WAL: ${{ inputs.max-wal }}
+        IN_MAX_DISK: ${{ inputs.max-disk-growth }}
+        IN_CHECK_QUERIES: ${{ inputs.check-queries }}
+        IN_TRAFFIC: ${{ inputs.traffic }}
         IN_IGNORE: ${{ inputs.ignore-tables }}
         IN_URL_ENV: ${{ inputs.url-env }}
+        IN_ARGS: ${{ inputs.args }}
         IN_FAIL_ON: ${{ inputs.fail-on }}
+        IN_COMMENT: ${{ inputs.comment }}
+        IN_COMMENT_KEY: ${{ inputs.comment-key }}
+        GH_TOKEN: ${{ inputs.github-token }}
       run: |
-        args=(--server "$IN_SERVER" --data "$IN_DATA" --max-lock "$IN_MAX_LOCK" --max-statement "$IN_MAX_STATEMENT" --fail-on "$IN_FAIL_ON")
+        args=(--server "$IN_SERVER")
         add() { if [ -n "$2" ]; then args+=("$1" "$2"); fi; }
+        flag() { if [ "$2" = "true" ]; then args+=("$1"); fi; }
+        lines() { while IFS= read -r v; do add "$1" "$v"; done <<< "$2"; }
+        add --config "$IN_CONFIG"
+        add --data "$IN_DATA"
+        add --max-lock "$IN_MAX_LOCK"
+        add --max-statement "$IN_MAX_STATEMENT"
+        add --fail-on "$IN_FAIL_ON"
         add --template "$IN_TEMPLATE"
         add --dump "$IN_DUMP"
         add --from-url "$IN_FROM_URL"
+        add --preset "$IN_PRESET"
+        flag --each "$IN_EACH"
         add --up "$IN_UP"
-        add --up-file "$IN_UP_FILE"
+        lines --up-file "$IN_UP_FILE"
         add --down "$IN_DOWN"
-        add --down-file "$IN_DOWN_FILE"
+        lines --down-file "$IN_DOWN_FILE"
+        add --step-up "$IN_STEP_UP"
+        add --step-down "$IN_STEP_DOWN"
         if [ "$IN_REAPPLY" = "false" ]; then args+=(--no-reapply); fi
-        while IFS= read -r t; do add --ignore-table "$t"; done <<< "$IN_IGNORE"
-        while IFS= read -r v; do add --url-env "$v"; done <<< "$IN_URL_ENV"
+        add --max-wal "$IN_MAX_WAL"
+        add --max-disk-growth "$IN_MAX_DISK"
+        add --check-queries "$IN_CHECK_QUERIES"
+        flag --traffic "$IN_TRAFFIC"
+        lines --ignore-table "$IN_IGNORE"
+        lines --url-env "$IN_URL_ENV"
+        while IFS= read -r v; do if [ -n "$v" ]; then args+=("$v"); fi; done <<< "$IN_ARGS"
 
-        json="$RUNNER_TEMP/migration-rehearsal.json"
-        markdown="$RUNNER_TEMP/migration-rehearsal.md"
+        json="$RUNNER_TEMP/migration-rehearsal-$IN_COMMENT_KEY.json"
+        markdown="$RUNNER_TEMP/migration-rehearsal-$IN_COMMENT_KEY.md"
+        sarif="$RUNNER_TEMP/migration-rehearsal-$IN_COMMENT_KEY.sarif"
         code=0
-        node "$GITHUB_ACTION_PATH/dist/cli.js" "${args[@]}" --json "$json" --markdown "$markdown" || code=$?
+        node "$GITHUB_ACTION_PATH/dist/cli.js" "${args[@]}" --json "$json" --markdown "$markdown" --sarif "$sarif" || code=$?
 
         if [ -f "$markdown" ]; then cat "$markdown" >> "$GITHUB_STEP_SUMMARY"; fi
         verdict=fail
@@ -120,5 +192,23 @@ runs:
           echo "verdict=$verdict"
           echo "report-json=$json"
           echo "report-markdown=$markdown"
+          echo "report-sarif=$sarif"
         } >> "$GITHUB_OUTPUT"
+
+        if [ "$IN_COMMENT" = "true" ] && [ -f "$markdown" ]; then
+          pr=$(node -p "try { const e = require(process.env.GITHUB_EVENT_PATH); String((e.pull_request && e.pull_request.number) || '') } catch { '' }")
+          if [ -z "$pr" ]; then
+            echo "Not a pull request event; skipping the comment."
+          else
+            marker="<!-- migration-rehearsal:$IN_COMMENT_KEY -->"
+            body="$RUNNER_TEMP/migration-rehearsal-comment-$IN_COMMENT_KEY.md"
+            { echo "$marker"; cat "$markdown"; } > "$body"
+            id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n 1) || id=""
+            if [ -n "$id" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" > /dev/null && echo "Updated comment $id on #$pr" || echo "::warning::Could not update the PR comment (does the job have pull-requests: write?)"
+            else
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -F "body=@$body" > /dev/null && echo "Commented on #$pr" || echo "::warning::Could not post the PR comment (does the job have pull-requests: write?)"
+            fi
+          fi
+        fi
         exit "$code"
