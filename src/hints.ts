@@ -12,8 +12,12 @@ interface Context {
   rewrites: Rewrite[];
   locks: LockObservation[];
   minRows: number;
+  pollMs?: number;
   file?: string;
 }
+
+/** A small table still earns a hint if it stayed locked this long: long enough for users to notice. */
+const NOTICEABLE_LOCK_MS = 100;
 
 const tableOfKey = (key: string) => {
   // "column s.t.c" / "constraint s.t.name" → "s.t"
@@ -28,11 +32,12 @@ function evidence(ctx: Context, table: string): string {
   const locks = ctx.locks.filter((l) => l.table === table);
   const worst = locks.sort((a, b) => b.heldMs - a.heldMs)[0];
   const parts = [`${table}${rows !== undefined ? `: ${fmtNum(rows)} rows` : ''}${bytes ? `, ${fmtBytes(bytes)}` : ''}`];
-  if (worst) parts.push(`blocked ${worst.blocks} for ~${fmtMs(worst.heldMs)} (${worst.mode})`);
+  const poll = ctx.pollMs ?? 50;
+  if (worst) parts.push(`blocked ${worst.blocks} for ${worst.heldMs < poll ? `<${fmtMs(poll)}` : `~${fmtMs(worst.heldMs)}`} (${worst.mode})`);
   return `Measured: ${parts.join('; ')}.`;
 }
 
-const big = (ctx: Context, table: string) => (ctx.before.data[table]?.rows ?? 0) >= ctx.minRows || ctx.locks.some((l) => l.table === table && l.heldMs > 0);
+const big = (ctx: Context, table: string) => (ctx.before.data[table]?.rows ?? 0) >= ctx.minRows || ctx.locks.some((l) => l.table === table && l.heldMs >= NOTICEABLE_LOCK_MS);
 
 function typeOf(def: string): string {
   return def.split(/ (?:NOT NULL|DEFAULT|GENERATED|COLLATE)/)[0];
