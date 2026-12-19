@@ -1,5 +1,5 @@
 {
-  "name": "migration-rehearsal",
+  "name": "@bishu00102/migration-rehearsal",
   "version": "0.4.0",
   "description": "Rehearse database migrations on a copy of real-sized data: run up, down and up again, then report schema drift, lost data, long table locks and slow statements.",
   "type": "module",

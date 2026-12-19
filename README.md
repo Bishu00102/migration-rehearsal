@@ -1,6 +1,7 @@
 # migration-rehearsal
 
 [![CI](https://github.com/Bishu00102/migration-rehearsal/actions/workflows/ci.yml/badge.svg)](https://github.com/Bishu00102/migration-rehearsal/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/@bishu00102/migration-rehearsal.svg)](https://www.npmjs.com/package/@bishu00102/migration-rehearsal)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Rehearse your Postgres and MySQL migrations on a copy of real-sized data before production does.**
@@ -122,12 +123,12 @@ migration-rehearsal --server mysql://root:pw@localhost:3306/mysql \
 Requires Node.js 20 or newer.
 
 ```
-npm install -g github:Bishu00102/migration-rehearsal
+npm install -g @bishu00102/migration-rehearsal
 ```
 
-Or run it without installing: `npx github:Bishu00102/migration-rehearsal --help`.
+Or run it without installing: `npx @bishu00102/migration-rehearsal --help`. The command it installs is `migration-rehearsal`.
 
-To pin the version used with npx, add a tag, for example `github:Bishu00102/migration-rehearsal#v0.2.0`.
+To run the latest code from GitHub instead: `npx github:Bishu00102/migration-rehearsal`.
 
 ## Use
 
