@@ -333,7 +333,6 @@ export async function rehearse(o, log = () => { }) {
         };
     };
     try {
-        log(`Creating scratch database ${name} from ${sourceLabel(o)}`);
         build = await buildScratch(o, name, log);
         created = true;
         const scratchUrl = build.url;

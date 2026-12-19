@@ -23,6 +23,7 @@ dropped at the end. Your source database is only read, never changed.
 
 Usage:
   migration-rehearsal [options]            (options can also live in rehearsal.yml)
+  migration-rehearsal cache list|clear --server <url>
 
 Where to rehearse:
   --server <url>          Postgres server for the scratch database. The user must be
@@ -36,6 +37,23 @@ Source of the data (pick one):
   --dump <file>           Restore a pg_dump file (plain SQL needs psql; custom or
                           directory format needs pg_restore).
   --from-url <url>        Copy this database: a replica or a masked copy.
+  --sample <percent>      Copy only this share of each big table (with --template
+                          or --from-url), and estimate times for the full data.
+                          Rows that would break a foreign key are dropped.
+  --sample-seed <n>       Pick a different sample. Default 1.
+  --sample-min-rows <n>   Copy tables smaller than this whole. Default 10000.
+  --mask                  Replace personal data (emails, names, phones, addresses,
+                          IPs, birth dates, secrets) before any migration runs. With
+                          --from-url or --sample, rows are masked before they leave
+                          the source.
+  --mask-column <c=how>   Mask a column, e.g. public.users.notes=redact (repeatable).
+                          How: email, name, phone, address, hash, redact, null, ip,
+                          date, or keep (leave a default-masked column alone).
+  --mask-salt <text>      Changes every mask value. Default: a fixed salt.
+  --cache                 Keep the prepared copy on --server as a database named
+                          rehearsal_cache_<hash> and reuse it next time.
+  --cache-refresh         Rebuild the cached copy.
+  --cache-ttl <hours>     How long a cached copy is used. Default 24.
 
 Migrations:
   --preset <tool>         Use ready-made commands for a migration tool:
@@ -110,6 +128,7 @@ const OPTIONS = {
   'from-url': { type: 'string' },
   sample: { type: 'string' },
   'sample-seed': { type: 'string' },
+  'sample-min-rows': { type: 'string' },
   mask: { type: 'boolean' },
   'mask-column': { type: 'string', multiple: true },
   'mask-salt': { type: 'string' },
@@ -204,11 +223,6 @@ export function parse(argv: string[]): Parsed | 'help' | 'version' {
   const { values, positionals } = parseArgs({ args: [...(config?.argv ?? []), ...argv], options: OPTIONS, allowPositionals: true });
   if (positionals.length && positionals[0] !== 'run') throw new UsageError(`Unknown argument "${positionals[0]}"`);
 
-  // Sampling, masking and caching are wired through the options but land in a later release.
-  for (const f of ['sample', 'mask', 'mask-column', 'cache'] as const) {
-    if (values[f] !== undefined || (f === 'mask' && config?.mask)) throw new UsageError(`--${f} is not available yet in ${VERSION}`);
-  }
-
   const serverUrl = values.server ?? process.env.REHEARSAL_SERVER_URL;
   if (!serverUrl) throw new UsageError('Give the scratch Postgres server with --server or REHEARSAL_SERVER_URL');
   try {
@@ -284,7 +298,7 @@ export function parse(argv: string[]): Parsed | 'help' | 'version' {
     const pct = num(values.sample.replace(/%$/, ''), 'sample', 0, { min: 0.0001 });
     if (pct > 100) throw new UsageError('--sample must be a percentage between 0 and 100');
     if (sources[0].kind === 'dump') throw new UsageError('--sample works with --template or --from-url, not --dump');
-    sample = { percent: pct, seed: num(values['sample-seed'], 'sample-seed', 1, { integer: true }), fullCopyBelowRows: 10_000 };
+    sample = { percent: pct, seed: num(values['sample-seed'], 'sample-seed', 1, { integer: true }), fullCopyBelowRows: num(values['sample-min-rows'], 'sample-min-rows', 10_000, { integer: true }) };
   }
 
   let mask: Options['mask'];

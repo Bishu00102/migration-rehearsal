@@ -1,6 +1,6 @@
 {
   "name": "migration-rehearsal",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Rehearse database migrations on a copy of real-sized data: run up, down and up again, then report schema drift, lost data, long table locks and slow statements.",
   "type": "module",
   "bin": {
@@ -43,11 +43,13 @@
   },
   "dependencies": {
     "pg": "^8.23.1",
+    "pg-copy-streams": "^7.0.0",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
+    "@types/pg-copy-streams": "^1.2.5",
     "embedded-postgres": "17.12.0-beta.19",
     "typescript": "^5.9.3"
   },

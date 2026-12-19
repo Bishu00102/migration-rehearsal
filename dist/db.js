@@ -45,7 +45,7 @@ async function withClient(url, fn) {
  * The admin connection must not sit in the template database: Postgres refuses to copy a
  * database that has other sessions in it.
  */
-function adminUrl(serverUrl, source) {
+export function adminUrl(serverUrl, source) {
     if (source.kind === 'template' && databaseOf(serverUrl) === source.database) {
         return withDatabase(serverUrl, 'postgres');
     }
@@ -102,10 +102,10 @@ function isCustomFormatDump(file) {
         closeSync(fd);
     }
 }
-async function restoreDump(file, targetUrl, verbose) {
+export async function restoreDump(file, targetUrl, verbose, extra = []) {
     const custom = isCustomFormatDump(file);
     const result = custom
-        ? await run('pg_restore', ['--no-owner', '--no-acl', '--exit-on-error', '--dbname', targetUrl, file], { echo: verbose })
+        ? await run('pg_restore', ['--no-owner', '--no-acl', '--exit-on-error', ...extra, '--dbname', targetUrl, file], { echo: verbose })
         : await run('psql', ['-X', '-q', '-v', 'ON_ERROR_STOP=1', '--dbname', targetUrl, '-f', file], { echo: verbose });
     if (result.code !== 0) {
         const tool = custom ? 'pg_restore' : 'psql';
@@ -118,10 +118,10 @@ async function restoreDump(file, targetUrl, verbose) {
         throw new Error(`Restoring ${file} with ${tool} failed${hint}:\n${result.output.trim().slice(-4000)}`);
     }
 }
-async function dumpFrom(url, verbose) {
+export async function dumpFrom(url, verbose, extra = []) {
     const dir = mkdtempSync(join(tmpdir(), 'migration-rehearsal-'));
     const file = join(dir, 'source.dump');
-    const result = await run('pg_dump', ['--format=custom', '--no-owner', '--no-acl', '--file', file, '--dbname', url], { echo: verbose });
+    const result = await run('pg_dump', ['--format=custom', '--no-owner', '--no-acl', ...extra, '--file', file, '--dbname', url], { echo: verbose });
     const cleanup = () => rmSync(dir, { recursive: true, force: true });
     if (result.code !== 0) {
         cleanup();
