@@ -443,6 +443,7 @@ describe('current-app queries', () => {
   test('check queries are split on semicolons but not inside strings or dollar quotes', () => {
     const parts = splitSql(`SELECT 'a;b'; -- c;\nSELECT $x$ ; $x$; SELECT "we;ird" FROM t`);
     assert.deepEqual(parts.map((p) => p.sql), ["SELECT 'a;b'", 'SELECT $x$ ; $x$', 'SELECT "we;ird" FROM t']);
+    assert.deepEqual(splitSql("INSERT INTO t VALUES (E'it\\'s; fine'); SELECT 'a\\'; SELECT 2").map((p) => p.sql), ["INSERT INTO t VALUES (E'it\\'s; fine')", "SELECT 'a\\'", 'SELECT 2']);
     const named = parseCheckQueries('-- name: first\nSELECT 1;\nSELECT 2');
     assert.equal(named[0].name, 'first');
     assert.match(named[1].name, /^query 2/);

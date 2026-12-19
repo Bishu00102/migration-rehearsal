@@ -34,9 +34,12 @@ export function splitSql(text: string): { sql: string; comments: string[] }[] {
       continue;
     }
     if (ch === "'" || ch === '"') {
+      // E'...' strings treat backslash as an escape, so \' does not end them.
+      const escapes = ch === "'" && /(^|[^\w$])[eE]$/.test(buf);
       let j = i + 1;
       while (j < text.length) {
-        if (text[j] === ch && text[j + 1] === ch) j += 2;
+        if (escapes && text[j] === '\\') j += 2;
+        else if (text[j] === ch && text[j + 1] === ch) j += 2;
         else if (text[j] === ch) break;
         else j++;
       }
