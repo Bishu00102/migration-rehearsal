@@ -106,8 +106,9 @@ jobs:
           dump: ${{ runner.temp }}/shop.dump
           up-file: test/fixtures/leaky-up.sql
           down-file: test/fixtures/leaky-down.sql
-          comment: ${{ github.event_name == 'pull_request' }}
-          comment-key: leaky
+          # No PR comment here: this run fails on purpose, and a comment on every PR
+          # emails the owner a red "FAIL". The comment text is still checked below.
+          comment: 'false'
 
       - name: Write the queries the deployed app runs
         run: |
