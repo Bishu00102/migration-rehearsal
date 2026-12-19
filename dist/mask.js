@@ -67,7 +67,8 @@ export function maskExpression(expr, type, strategy, salt, notNull = false) {
             body = `'Person ' || upper(left(${h}, 6))`;
             break;
         case 'phone':
-            body = `'+1555' || lpad(((('x' || left(${h}, 8))::bit(32)::bigint) % 10000000)::text, 7, '0')`;
+            // 14 digits (10^14 values) keep a unique phone column unique; 15 characters fit E.164.
+            body = `'+' || lpad(((('x' || left(${h}, 12))::bit(48)::bigint) % 100000000000000)::text, 14, '0')`;
             break;
         case 'address':
             body = `(((('x' || left(${h}, 4))::bit(16)::int) % 9000) + 100)::text || ' Example Street'`;

@@ -11,7 +11,7 @@ import { mergeLocks } from '../dist/rehearse.js';
 import { parse } from '../dist/args.js';
 import { parseCheckQueries, splitSql } from '../dist/checks.js';
 import { parseBytes } from '../dist/format.js';
-import { planMasks } from '../dist/mask.js';
+import { maskExpression, planMasks } from '../dist/mask.js';
 import { writeFileSync } from 'node:fs';
 import { startPostgres } from './pg-server.mjs';
 
@@ -240,6 +240,15 @@ describe('masking, caching and sampling', () => {
     ]);
   });
 
+  test('masks are deterministic and keep 100,000 distinct phone numbers distinct', async () => {
+    const phone = maskExpression('v', 'text', 'phone', 'salt');
+    const [r] = await sql('postgres', `SELECT count(DISTINCT ${phone})::int AS n, max(length(${phone}))::int AS len,
+      bool_and(${phone} = ${phone}) AS same FROM (SELECT '+44 20 7946 ' || g AS v FROM generate_series(1, 100000) g) t`);
+    assert.deepEqual(r, { n: 100000, len: 15, same: true });
+    const [n] = await sql('postgres', `SELECT ${maskExpression('NULL::text', 'text', 'email', 's')} AS e`);
+    assert.equal(n.e, null);
+  });
+
   test('--mask masks personal data in the copy before the migration runs, keeping values unique', async () => {
     const r = await rehearse(['--template', 'source', '--mask', ...maskUp]);
     assert.equal(r.code, 0, r.stdout + r.stderr);
@@ -297,6 +306,37 @@ describe('masking, caching and sampling', () => {
     // Same seed, same sample.
     const again = await rehearse(['--template', 'source', '--sample', '20', '--sample-min-rows', '100', '--up-file', fx('good-up.sql')]);
     assert.equal(again.report.rows, r.report.rows);
+
+    // Partitioned and inherited tables: each table's own rows only, and foreign keys into a
+    // partitioned table still hold after sampling.
+    await sql('postgres', 'DROP DATABASE IF EXISTS parts');
+    await sql('postgres', 'CREATE DATABASE parts');
+    await sql('parts', `
+      CREATE TABLE accounts (id int PRIMARY KEY, label text) PARTITION BY RANGE (id);
+      CREATE TABLE accounts_a PARTITION OF accounts FOR VALUES FROM (1) TO (1501);
+      CREATE TABLE accounts_b PARTITION OF accounts FOR VALUES FROM (1501) TO (3001);
+      INSERT INTO accounts SELECT g, 'a' || g FROM generate_series(1, 3000) g;
+      CREATE TABLE events (id serial PRIMARY KEY, account_id int NOT NULL REFERENCES accounts (id));
+      INSERT INTO events (account_id) SELECT 1 + g % 3000 FROM generate_series(1, 6000) g;
+      CREATE TABLE base_log (id int, note text);
+      CREATE TABLE child_log () INHERITS (base_log);
+      INSERT INTO base_log SELECT g, 'base' FROM generate_series(1, 500) g;
+      INSERT INTO child_log SELECT g, 'child' FROM generate_series(1, 500) g;
+      ANALYZE;`);
+    const p = await rehearse(['--template', 'parts', '--sample', '30', '--sample-min-rows', '100', '--keep', '--up-file', fx('m1-up.sql'), '--down-file', fx('m1-down.sql')]);
+    assert.equal(p.code, 0, p.stdout + p.stderr);
+    const db = p.report.scratchDatabase;
+    try {
+      const [c] = await sql(db, `SELECT (SELECT count(*) FROM ONLY base_log)::int AS base, (SELECT count(*) FROM child_log)::int AS child,
+        (SELECT count(*) FROM base_log WHERE note = 'child')::int AS child_via_base,
+        (SELECT count(*) FROM events e WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = e.account_id))::int AS orphans`);
+      assert.ok(c.base > 0 && c.base < 500, JSON.stringify(c));
+      assert.equal(c.child_via_base, c.child, JSON.stringify(c));
+      assert.equal(c.orphans, 0);
+    } finally {
+      await sql('postgres', `DROP DATABASE "${db}" WITH (FORCE)`);
+      await sql('postgres', 'DROP DATABASE parts WITH (FORCE)');
+    }
   });
 });
 

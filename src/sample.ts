@@ -75,7 +75,7 @@ async function listForeignKeys(c: pg.Client): Promise<ForeignKey[]> {
       FROM pg_constraint con
       JOIN pg_class cc ON cc.oid = con.conrelid JOIN pg_namespace cn ON cn.oid = cc.relnamespace
       JOIN pg_class pc ON pc.oid = con.confrelid JOIN pg_namespace pn ON pn.oid = pc.relnamespace
-     WHERE con.contype = 'f' AND cc.relkind = 'r'`);
+     WHERE con.contype = 'f' AND cc.relkind IN ('r', 'p') AND con.conparentid = 0`);
   return res.rows.map((r) => ({ child: r.child, parent: r.parent, childCols: r.child_cols, parentCols: r.parent_cols }));
 }
 
@@ -110,7 +110,8 @@ export async function copyDatabase(sourceUrl: string, targetUrl: string, plan: C
       if (!cols.length) continue;
       const sample = plan.percent < 100 && t.estRows >= plan.fullCopyBelowRows;
       if (sample) sampled.add(t.table);
-      const from = sample ? `${qualified(t.table)} TABLESAMPLE BERNOULLI (${plan.percent}) REPEATABLE (${Math.trunc(plan.seed)})` : qualified(t.table);
+      // ONLY: with table inheritance, each child table is copied on its own.
+      const from = sample ? `ONLY ${qualified(t.table)} TABLESAMPLE BERNOULLI (${plan.percent}) REPEATABLE (${Math.trunc(plan.seed)})` : `ONLY ${qualified(t.table)}`;
       const out = src.query(copyTo(`COPY (SELECT ${exprs.join(', ')} FROM ${from}) TO STDOUT`));
       const into = dst.query(copyFrom(`COPY ${qualified(t.table)} (${cols.join(', ')}) FROM STDIN`));
       try {
@@ -127,7 +128,9 @@ export async function copyDatabase(sourceUrl: string, targetUrl: string, plan: C
     if (sampled.size) {
       // A sampled child row may point at a parent row that was not sampled. Delete those,
       // repeatedly, since deleting a parent can orphan its own children.
-      const fks = (await listForeignKeys(src)).filter((f) => tables.some((t) => t.table === f.child) && tables.some((t) => t.table === f.parent));
+      // Parents may be partitioned tables (their rows live in the partitions) or extension
+      // tables; both exist in the copy. A partitioned child is cleaned through its root.
+      const fks = await listForeignKeys(src);
       for (let pass = 0; pass < 25; pass++) {
         let deleted = 0;
         for (const fk of fks) {
