@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [22]
+        include:
+          - os: ubuntu-latest
+            node: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Check that the committed dist/ matches the source
+        shell: bash
+        run: git diff --exit-code -- dist
+
+  action:
+    name: GitHub Action end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: pw
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: pw
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Seed a source database and dump it
+        run: |
+          psql -v ON_ERROR_STOP=1 -c 'CREATE DATABASE shop'
+          psql -v ON_ERROR_STOP=1 -d shop -c "
+            CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL UNIQUE, name text);
+            INSERT INTO users (email, name) SELECT 'user' || g || '@example.test', 'User ' || g FROM generate_series(1, 50000) g;"
+          pg_dump -Fc -f "$RUNNER_TEMP/shop.dump" shop
+
+      - name: Rehearse a reversible migration (copy of a database)
+        id: good
+        uses: ./
+        with:
+          server-url: postgres://postgres:pw@localhost:5432/postgres
+          template: shop
+          up-file: test/fixtures/good-up.sql
+          down-file: test/fixtures/good-down.sql
+
+      - name: Rehearse a broken rollback (restored from a dump)
+        id: leaky
+        continue-on-error: true
+        uses: ./
+        with:
+          server-url: postgres://postgres:pw@localhost:5432/postgres
+          dump: ${{ runner.temp }}/shop.dump
+          up-file: test/fixtures/leaky-up.sql
+          down-file: test/fixtures/leaky-down.sql
+
+      - name: Check the verdicts
+        run: |
+          echo "good: ${{ steps.good.outputs.verdict }}, leaky: ${{ steps.leaky.outputs.verdict }}"
+          test "${{ steps.good.outputs.verdict }}" = pass
+          test "${{ steps.leaky.outputs.verdict }}" = fail
+          grep -q 'did not restore the original schema' "${{ steps.leaky.outputs.report-markdown }}"
+          left=$(psql -Atc "SELECT count(*) FROM pg_database WHERE datname LIKE 'rehearsal\_%'")
+          test "$left" = 0

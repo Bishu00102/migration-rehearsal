@@ -1,0 +1,124 @@
+name: Migration Rehearsal
+description: Rehearse Postgres migrations on a copy of real data. Catches broken rollbacks, lost data and long table locks before production does.
+author: Bishu00102
+branding:
+  icon: database
+  color: blue
+
+inputs:
+  server-url:
+    description: Postgres server for the throwaway database, e.g. a service container. The user must be allowed to CREATE DATABASE.
+    required: true
+  template:
+    description: Copy this database, already on the server, as the source.
+    required: false
+  dump:
+    description: Restore this pg_dump file as the source.
+    required: false
+  from-url:
+    description: pg_dump this database (a replica or masked copy) as the source.
+    required: false
+  up:
+    description: Shell command that applies pending migrations. It gets the scratch database as DATABASE_URL and PG* variables.
+    required: false
+  up-file:
+    description: SQL file to run as the up migration instead of a command.
+    required: false
+  down:
+    description: Shell command that rolls the migrations back.
+    required: false
+  down-file:
+    description: SQL file to run as the down migration instead of a command.
+    required: false
+  reapply:
+    description: Run up again after down and compare. true or false.
+    default: 'true'
+  data:
+    description: checksum, count or off.
+    default: checksum
+  max-lock:
+    description: Fail if a table is locked against reads or writes for longer than this many milliseconds.
+    default: '5000'
+  max-statement:
+    description: Fail if one statement runs longer than this many milliseconds. 0 turns it off.
+    default: '0'
+  ignore-tables:
+    description: Tables to skip, one per line, as name or schema.name.
+    required: false
+  url-env:
+    description: Extra environment variable names to set to the scratch database URL, one per line.
+    required: false
+  working-directory:
+    description: Where to run the migration commands.
+    default: .
+  fail-on:
+    description: error or warning.
+    default: error
+
+outputs:
+  verdict:
+    description: pass or fail.
+    value: ${{ steps.rehearse.outputs.verdict }}
+  report-json:
+    description: Path to the JSON report.
+    value: ${{ steps.rehearse.outputs.report-json }}
+  report-markdown:
+    description: Path to the Markdown report, ready for a PR comment.
+    value: ${{ steps.rehearse.outputs.report-markdown }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install migration-rehearsal
+      shell: bash
+      run: cd "$GITHUB_ACTION_PATH" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error
+
+    - name: Rehearse migrations
+      id: rehearse
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        IN_SERVER: ${{ inputs.server-url }}
+        IN_TEMPLATE: ${{ inputs.template }}
+        IN_DUMP: ${{ inputs.dump }}
+        IN_FROM_URL: ${{ inputs.from-url }}
+        IN_UP: ${{ inputs.up }}
+        IN_UP_FILE: ${{ inputs.up-file }}
+        IN_DOWN: ${{ inputs.down }}
+        IN_DOWN_FILE: ${{ inputs.down-file }}
+        IN_REAPPLY: ${{ inputs.reapply }}
+        IN_DATA: ${{ inputs.data }}
+        IN_MAX_LOCK: ${{ inputs.max-lock }}
+        IN_MAX_STATEMENT: ${{ inputs.max-statement }}
+        IN_IGNORE: ${{ inputs.ignore-tables }}
+        IN_URL_ENV: ${{ inputs.url-env }}
+        IN_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        args=(--server "$IN_SERVER" --data "$IN_DATA" --max-lock "$IN_MAX_LOCK" --max-statement "$IN_MAX_STATEMENT" --fail-on "$IN_FAIL_ON")
+        add() { if [ -n "$2" ]; then args+=("$1" "$2"); fi; }
+        add --template "$IN_TEMPLATE"
+        add --dump "$IN_DUMP"
+        add --from-url "$IN_FROM_URL"
+        add --up "$IN_UP"
+        add --up-file "$IN_UP_FILE"
+        add --down "$IN_DOWN"
+        add --down-file "$IN_DOWN_FILE"
+        if [ "$IN_REAPPLY" = "false" ]; then args+=(--no-reapply); fi
+        while IFS= read -r t; do add --ignore-table "$t"; done <<< "$IN_IGNORE"
+        while IFS= read -r v; do add --url-env "$v"; done <<< "$IN_URL_ENV"
+
+        json="$RUNNER_TEMP/migration-rehearsal.json"
+        markdown="$RUNNER_TEMP/migration-rehearsal.md"
+        code=0
+        node "$GITHUB_ACTION_PATH/dist/cli.js" "${args[@]}" --json "$json" --markdown "$markdown" || code=$?
+
+        if [ -f "$markdown" ]; then cat "$markdown" >> "$GITHUB_STEP_SUMMARY"; fi
+        verdict=fail
+        if [ -f "$json" ]; then verdict=$(node -p "require(process.argv[1]).verdict" "$json"); fi
+        if [ "$code" -ne 0 ]; then verdict=fail; fi
+        {
+          echo "verdict=$verdict"
+          echo "report-json=$json"
+          echo "report-markdown=$markdown"
+        } >> "$GITHUB_OUTPUT"
+        exit "$code"

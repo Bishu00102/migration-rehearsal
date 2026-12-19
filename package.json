@@ -1,0 +1,60 @@
+{
+  "name": "migration-rehearsal",
+  "version": "0.1.0",
+  "description": "Rehearse database migrations on a copy of real-sized data: run up, down and up again, then report schema drift, lost data, long table locks and slow statements.",
+  "type": "module",
+  "bin": {
+    "migration-rehearsal": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test --test-concurrency=1 test/rehearsal.test.mjs",
+    "prepublishOnly": "npm test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "migrations",
+    "database",
+    "rollback",
+    "schema",
+    "ci",
+    "testing",
+    "locks",
+    "devops"
+  ],
+  "author": "Bishu00102",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Bishu00102/migration-rehearsal.git"
+  },
+  "homepage": "https://github.com/Bishu00102/migration-rehearsal#readme",
+  "bugs": {
+    "url": "https://github.com/Bishu00102/migration-rehearsal/issues"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "embedded-postgres": "17.12.0-beta.19",
+    "typescript": "^5.9.3"
+  },
+  "allowScripts": {
+    "@embedded-postgres/windows-x64@17.12.0-beta.19": true,
+    "@embedded-postgres/linux-x64@17.12.0-beta.19": true,
+    "@embedded-postgres/linux-arm64@17.12.0-beta.19": true,
+    "@embedded-postgres/darwin-x64@17.12.0-beta.19": true,
+    "@embedded-postgres/darwin-arm64@17.12.0-beta.19": true
+  }
+}
