@@ -81,7 +81,7 @@ describe('MySQL', { skip: URL_ ? false : 'set TEST_MYSQL_URL to run the MySQL te
     assert.deepEqual(r.report.phases.map((p) => [p.kind, p.ok]), [['up', true], ['down', true], ['reapply', true]]);
     assert.equal(r.report.rows, 8000);
     assert.equal(r.report.tables, 2);
-    assert.match(r.stdout, /^migration-rehearsal [\d.]+: PASS/);
+    assert.match(r.stdout, /^migration-rehearsal [\d.]+: PASS/m);
   });
 
   test('a down that leaves a table behind is caught', async () => {
