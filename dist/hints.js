@@ -2,6 +2,8 @@
 // is derived from what the rehearsal saw happen, so it works whatever tool wrote the SQL,
 // and it carries the measured cost on your data.
 import { fmtBytes, fmtMs, fmtNum } from './format.js';
+/** A small table still earns a hint if it stayed locked this long: long enough for users to notice. */
+const NOTICEABLE_LOCK_MS = 100;
 const tableOfKey = (key) => {
     // "column s.t.c" / "constraint s.t.name" → "s.t"
     const name = key.slice(key.indexOf(' ') + 1);
@@ -14,11 +16,12 @@ function evidence(ctx, table) {
     const locks = ctx.locks.filter((l) => l.table === table);
     const worst = locks.sort((a, b) => b.heldMs - a.heldMs)[0];
     const parts = [`${table}${rows !== undefined ? `: ${fmtNum(rows)} rows` : ''}${bytes ? `, ${fmtBytes(bytes)}` : ''}`];
+    const poll = ctx.pollMs ?? 50;
     if (worst)
-        parts.push(`blocked ${worst.blocks} for ~${fmtMs(worst.heldMs)} (${worst.mode})`);
+        parts.push(`blocked ${worst.blocks} for ${worst.heldMs < poll ? `<${fmtMs(poll)}` : `~${fmtMs(worst.heldMs)}`} (${worst.mode})`);
     return `Measured: ${parts.join('; ')}.`;
 }
-const big = (ctx, table) => (ctx.before.data[table]?.rows ?? 0) >= ctx.minRows || ctx.locks.some((l) => l.table === table && l.heldMs > 0);
+const big = (ctx, table) => (ctx.before.data[table]?.rows ?? 0) >= ctx.minRows || ctx.locks.some((l) => l.table === table && l.heldMs >= NOTICEABLE_LOCK_MS);
 function typeOf(def) {
     return def.split(/ (?:NOT NULL|DEFAULT|GENERATED|COLLATE)/)[0];
 }
@@ -42,7 +45,7 @@ export function riskHints(ctx) {
         if (viaConstraint)
             continue; // reported below
         const blocked = ctx.locks.some((l) => l.table === table && (l.mode === 'ShareLock' || l.mode === 'ShareRowExclusiveLock'));
-        if (!blocked)
+        if (!blocked || !big(ctx, table))
             continue;
         add('RISK_INDEX_BLOCKS_WRITES', table, `building ${a.key.slice(6)} blocked writes to ${table}`, [
             'CREATE INDEX CONCURRENTLY ... (outside a transaction block).',

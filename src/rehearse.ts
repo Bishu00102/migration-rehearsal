@@ -545,7 +545,7 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
       if (o.hints && engine.name === 'postgres') {
         const diff = diffSchema(prev.schema, after.schema);
         const locks = mergeLocks(monitor.locks.filter((l) => l.phase === label));
-        findings.push(...riskHints({ phase: label, before: prev, after, diff, rewrites: result.rewrites, locks, minRows: o.hintMinRows, file }));
+        findings.push(...riskHints({ phase: label, before: prev, after, diff, rewrites: result.rewrites, locks, minRows: o.hintMinRows, pollMs: o.pollMs, file }));
       }
       await runChecks(label, 'up');
     }
