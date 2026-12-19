@@ -3,15 +3,13 @@
 // compare with the first run. Everything is measured while it runs.
 import { readFileSync } from 'node:fs';
 import { basename, relative, resolve } from 'node:path';
-import pg from 'pg';
 import { runCheck, planRegression } from './checks.js';
-import { databaseOf, dropScratch, redact, run, scratchName, withClient } from './db.js';
+import { databaseOf, redact, run, scratchName, withClient } from './db.js';
+import { engineFor, postgres } from './engine.js';
 import { anyChange, diffData, diffSchema, isEmptyDiff } from './diff.js';
 import { fmtBytes, fmtMs, fmtNum } from './format.js';
 import { riskHints } from './hints.js';
-import { Monitor } from './monitor.js';
-import { DEFAULT_IGNORED_TABLES, appliedCount, findRewrites, snapshot } from './snapshot.js';
-import { buildScratch } from './source.js';
+import { DEFAULT_IGNORED_TABLES, appliedCount, findRewrites } from './snapshot.js';
 import { Traffic } from './traffic.js';
 import { VERSION } from './version.js';
 export { fmtMs };
@@ -24,16 +22,16 @@ export function sourceLabel(o) {
         return `copy of database "${s.database}"`;
     if (s.kind === 'dump')
         return `dump file ${s.file}`;
-    return `pg_dump of ${redact(s.url)}`;
+    return `copy of ${redact(s.url)}`;
 }
 /** Values for {placeholders} in commands. */
-export function placeholders(scratchUrl, extra) {
+export function placeholders(scratchUrl, extra, engine = postgres) {
     const u = new URL(scratchUrl);
     const database = databaseOf(scratchUrl);
-    const port = u.port || '5432';
+    const port = u.port || engine.defaultPort;
     return {
         url: scratchUrl,
-        jdbc_url: `jdbc:postgresql://${u.hostname}:${port}/${database}`,
+        jdbc_url: engine.jdbcUrl(u.hostname, port, database),
         host: u.hostname,
         port,
         user: decodeURIComponent(u.username),
@@ -47,16 +45,12 @@ export function fillPlaceholders(command, values) {
     return command.replace(/\{(url|jdbc_url|host|port|user|password|database|dir|steps)\}/g, (_, k) => values[k]);
 }
 /** Environment for migration commands: every common way of naming the database points at the scratch copy. */
-export function commandEnv(scratchUrl, phase, extraNames) {
-    const v = placeholders(scratchUrl, { dir: '', steps: 0 });
+export function commandEnv(scratchUrl, phase, extraNames, engine = postgres) {
+    const v = placeholders(scratchUrl, { dir: '', steps: 0 }, engine);
     const env = {
         ...process.env,
         DATABASE_URL: scratchUrl,
-        PGHOST: v.host,
-        PGPORT: v.port,
-        PGUSER: v.user,
-        PGPASSWORD: v.password,
-        PGDATABASE: v.database,
+        ...engine.env(scratchUrl, v),
         JDBC_DATABASE_URL: v.jdbc_url,
         FLYWAY_URL: v.jdbc_url,
         FLYWAY_USER: v.user,
@@ -86,7 +80,16 @@ function dataLines(diffs) {
         return `${d.table}: same ${fmtNum(d.after.rows)} rows, but their contents changed`;
     }));
 }
-const STRENGTH = { AccessExclusiveLock: 4, ExclusiveLock: 3, ShareRowExclusiveLock: 2, ShareLock: 1 };
+const STRENGTH = {
+    AccessExclusiveLock: 4,
+    ExclusiveLock: 3,
+    ShareRowExclusiveLock: 2,
+    ShareLock: 1,
+    EXCLUSIVE: 4,
+    SHARED_NO_READ_WRITE: 3,
+    SHARED_NO_WRITE: 2,
+    SHARED_READ_ONLY: 1,
+};
 /**
  * One statement often holds several locks on a table at once (ALTER TABLE takes ACCESS
  * EXCLUSIVE, a CREATE INDEX in the same transaction adds SHARE). Per step and table, keep
@@ -106,27 +109,15 @@ export function mergeLocks(locks) {
 }
 const fileOf = (o, step) => (step.kind === 'sql' ? relative(o.cwd, resolve(o.cwd, step.file)).replace(/\\/g, '/') : undefined);
 async function execStep(ctx, step, label) {
-    const { o, scratchUrl } = ctx;
+    const { o, scratchUrl, engine } = ctx;
     if (step.kind === 'sql') {
         const sql = readFileSync(resolve(o.cwd, step.file), 'utf8');
-        const client = new pg.Client({ connectionString: scratchUrl, application_name: 'migration-rehearsal-sql' });
-        try {
-            await client.connect();
-            await client.query(sql);
-            return { ok: true, exitCode: 0, output: '', command: describeStep(step) };
-        }
-        catch (err) {
-            const e = err;
-            const line = e.position ? ` (line ${sql.slice(0, Number(e.position)).split('\n').length})` : '';
-            return { ok: false, exitCode: 1, output: `${e.message}${line}`, command: describeStep(step) };
-        }
-        finally {
-            await client.end().catch(() => { });
-        }
+        const r = await engine.execSql(scratchUrl, sql);
+        return { ok: r.ok, exitCode: r.ok ? 0 : 1, output: r.output, command: describeStep(step) };
     }
-    const values = placeholders(scratchUrl, { dir: o.migrationsDir, steps: Math.max(1, ctx.stepsCount) });
+    const values = placeholders(scratchUrl, { dir: o.migrationsDir, steps: Math.max(1, ctx.stepsCount) }, engine);
     const cmd = fillPlaceholders(step.command, values);
-    const res = await run(cmd, [], { shell: true, cwd: o.cwd, env: commandEnv(scratchUrl, label, o.urlEnv), timeoutMs: o.timeoutMs, echo: o.verbose });
+    const res = await run(cmd, [], { shell: true, cwd: o.cwd, env: commandEnv(scratchUrl, label, o.urlEnv, engine), timeoutMs: o.timeoutMs, echo: o.verbose });
     const hide = (s) => {
         let out = s.split(scratchUrl).join(redact(scratchUrl));
         if (values.password)
@@ -157,7 +148,7 @@ async function runPhase(ctx, kind, step, name, s, label, before) {
     const trafficStats = traffic ? await traffic.stop() : [];
     const peak = await monitor.stop();
     const walBytes = await monitor.walSince(wal);
-    const after = res.ok ? await withClient(ctx.scratchUrl, (c) => snapshot(c, o.data, ctx.ignored)) : null;
+    const after = res.ok ? await ctx.engine.snapshot(ctx.scratchUrl, o.data, ctx.ignored) : null;
     const result = {
         kind,
         label,
@@ -241,6 +232,7 @@ export async function rehearse(o, log = () => { }) {
     const migrations = [];
     const checkRows = [];
     let monitor;
+    let engine = postgres;
     let traffic;
     let created = false;
     let tables = 0;
@@ -333,19 +325,20 @@ export async function rehearse(o, log = () => { }) {
         };
     };
     try {
-        build = await buildScratch(o, name, log);
+        engine = await engineFor(o.serverUrl);
         created = true;
+        build = await engine.build(o, name, log);
         const scratchUrl = build.url;
         for (const n of build.notes)
             findings.push(n);
-        monitor = new Monitor(scratchUrl, o.pollMs);
+        monitor = engine.monitor(scratchUrl, o.pollMs);
         await monitor.connect();
         if (o.traffic) {
             traffic = new Traffic(scratchUrl, o.traffic);
             await traffic.connect();
         }
-        const ctx = { o, scratchUrl, phases, findings, monitor, traffic, stepsCount: 0, ignored, log };
-        const snap = () => withClient(scratchUrl, (c) => snapshot(c, o.data, ignored));
+        const ctx = { o, scratchUrl, phases, findings, monitor, engine, traffic, stepsCount: 0, ignored, log };
+        const snap = () => engine.snapshot(scratchUrl, o.data, ignored);
         // Old-app queries need fresh statistics for meaningful plans.
         const checks = o.checkQueries;
         const analyze = () => (checks.length ? withClient(scratchUrl, (c) => c.query('ANALYZE')) : Promise.resolve());
@@ -450,7 +443,7 @@ export async function rehearse(o, log = () => { }) {
                         id: 'UP_NO_CHANGE',
                         severity: 'warning',
                         title: `"${o.iterate.up.kind === 'command' ? o.iterate.up.command : 'up'}" changed nothing in the scratch database`,
-                        details: ['Either there were no pending migrations, or the command migrated a different database.', 'Commands get the scratch database as DATABASE_URL and PG* variables. Check that your tool reads one of them, or pass --url-env NAME.'],
+                        details: ['Either there were no pending migrations, or the command migrated a different database.', `Commands get the scratch database as DATABASE_URL and ${engine.name === 'mysql' ? 'MYSQL_* / DB_*' : 'PG*'} variables. Check that your tool reads one of them, or pass --url-env NAME.`],
                     });
                 }
                 break;
@@ -469,7 +462,7 @@ export async function rehearse(o, log = () => { }) {
                     phase: label,
                     file,
                     title: `"${label}" changed nothing in the scratch database`,
-                    details: ['Either there were no pending migrations, or the command migrated a different database.', 'Commands get the scratch database as DATABASE_URL and PG* variables. Check that your tool reads one of them, or pass --url-env NAME.'],
+                    details: ['Either there were no pending migrations, or the command migrated a different database.', `Commands get the scratch database as DATABASE_URL and ${engine.name === 'mysql' ? 'MYSQL_* / DB_*' : 'PG*'} variables. Check that your tool reads one of them, or pass --url-env NAME.`],
                 });
             }
             const invalid = Object.entries(after.schema).filter(([k, v]) => k.startsWith('index ') && v.def.endsWith('(INVALID)') && !prev.schema[k]?.def.endsWith('(INVALID)'));
@@ -483,7 +476,7 @@ export async function rehearse(o, log = () => { }) {
                     details: invalid.map(([k]) => `${k}: Postgres won't use it, but still updates it on every write. A failed CREATE INDEX CONCURRENTLY does this.`),
                 });
             }
-            if (o.hints) {
+            if (o.hints && engine.name === 'postgres') {
                 const diff = diffSchema(prev.schema, after.schema);
                 const locks = mergeLocks(monitor.locks.filter((l) => l.phase === label));
                 findings.push(...riskHints({ phase: label, before: prev, after, diff, rewrites: result.rewrites, locks, minRows: o.hintMinRows, file }));
@@ -586,7 +579,7 @@ export async function rehearse(o, log = () => { }) {
         await monitor?.end();
         if (created && !o.keep) {
             log(`Dropping scratch database ${name}`);
-            await dropScratch(o.serverUrl, name).catch((e) => log(`Could not drop ${name}: ${e.message}`));
+            await engine.drop(o.serverUrl, name).catch((e) => log(`Could not drop ${name}: ${e.message}`));
         }
     }
 }

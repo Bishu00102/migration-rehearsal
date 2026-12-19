@@ -3,7 +3,7 @@
 [![CI](https://github.com/Bishu00102/migration-rehearsal/actions/workflows/ci.yml/badge.svg)](https://github.com/Bishu00102/migration-rehearsal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Rehearse your Postgres migrations on a copy of real-sized data before production does.**
+**Rehearse your Postgres and MySQL migrations on a copy of real-sized data before production does.**
 
 A migration that passes on an empty CI database can still:
 
@@ -95,6 +95,27 @@ Each hint is backed by what was measured on your data, not just by the SQL text,
 Table and index rewrites are detected from the storage itself: a rewritten relation gets new files. The report lists each one with its size before and after.
 
 Migration-history tables of common tools (Rails, Prisma, Django, Alembic, Flyway, Liquibase, Knex, golang-migrate, goose, Sequelize, TypeORM, Drizzle, Entity Framework and more) are skipped, since they change on every run.
+
+## MySQL
+
+Point `--server` at a MySQL 8 server and everything above works the same, with `mysql://` URLs:
+
+```bash
+migration-rehearsal --server mysql://root:pw@localhost:3306/mysql \
+  --template shop --preset rails
+```
+
+- **Checks:** failed steps, schema left behind by `down` (tables, columns, indexes, foreign keys, checks, views, triggers, routines), lost data, data that differs on reapply, long metadata locks, slow statements, one migration at a time, config files, presets, SARIF and the PR comment.
+- **Sources:**
+  - `--template` copies a database on the same server with `SHOW CREATE TABLE` and `INSERT … SELECT`. No client tools are needed.
+  - `--dump` restores a `mysqldump` file with the `mysql` client.
+  - `--from-url` runs `mysqldump` first.
+- **Locks:** read from `performance_schema.metadata_locks`, which is on by default.
+  - `EXCLUSIVE` and `SHARED_NO_READ_WRITE` locks (`LOCK TABLES … WRITE`, the start and end of most `ALTER TABLE`s) block reads and writes.
+  - `SHARED_NO_WRITE` (`ALTER TABLE … ALGORITHM=COPY`) and `SHARED_READ_ONLY` block writes.
+- **Environment:** commands get `DATABASE_URL` (`mysql://…`), `MYSQL_HOST` / `MYSQL_TCP_PORT` / `MYSQL_PWD`, and `DB_HOST` / `DB_PORT` / `DB_USERNAME` / `DB_PASSWORD` / `DB_DATABASE`.
+- **Postgres-only for now:** sampling, masking, caching, traffic simulation, check queries, risk hints, rewrite detection and WAL measurement.
+- **MySQL DDL is not transactional:** a migration that fails halfway leaves the copy half-migrated. That's what would happen in production too, and the rehearsal shows it.
 
 ## Install
 
@@ -312,7 +333,7 @@ Inputs mirror the CLI options: `config`, `template`, `dump`, `from-url`, `sample
 
 ## Limits
 
-- **Postgres only** for now. MySQL is the next candidate.
+- **Postgres and MySQL 8+.** MySQL has the core checks; see [MySQL](#mysql) for what is Postgres-only.
 - **Traffic is simulated.** Without `--traffic`, lock times are measured on an idle copy. Even with it, production has long-running queries a migration must wait behind before it gets its lock, and everything queues behind it meanwhile. Treat the times as a floor and keep `--max-lock` well under your app's timeouts.
 - **Hardware matters.** Run it on a server sized like production to get comparable times.
 - **Masking is rule-based.** `--mask` catches columns by name and type. It can't find personal data inside JSON or free text, so check the list in the report, add `--mask-column` rules, and prefer an already-masked snapshot when you have one. Personal data should not end up on CI runners.
@@ -329,7 +350,7 @@ npm install
 npm test        # builds, then starts a real Postgres 17 from the embedded-postgres binaries
 ```
 
-Set `TEST_DATABASE_URL` to test against a server you already run. The Action runs the committed `dist/`, so commit it after `npm run build`.
+Set `TEST_DATABASE_URL` to test against a server you already run, and `TEST_MYSQL_URL` (for example `mysql://root:pw@127.0.0.1:3306/mysql`) to run the MySQL tests. The Action runs the committed `dist/`, so commit it after `npm run build`.
 
 ## License
 

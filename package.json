@@ -1,6 +1,6 @@
 {
   "name": "migration-rehearsal",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Rehearse database migrations on a copy of real-sized data: run up, down and up again, then report schema drift, lost data, long table locks and slow statements.",
   "type": "module",
   "bin": {
@@ -13,7 +13,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test --test-concurrency=1 test/rehearsal.test.mjs",
+    "test": "npm run build && node --test --test-concurrency=1 test/rehearsal.test.mjs test/mysql.test.mjs",
     "prepublishOnly": "npm test"
   },
   "engines": {
@@ -42,6 +42,7 @@
     "url": "https://github.com/Bishu00102/migration-rehearsal/issues"
   },
   "dependencies": {
+    "mysql2": "^3.27.0",
     "pg": "^8.23.1",
     "pg-copy-streams": "^7.0.0",
     "yaml": "^2.9.1"

@@ -26,8 +26,9 @@ Usage:
   migration-rehearsal cache list|clear --server <url>
 
 Where to rehearse:
-  --server <url>          Postgres server for the scratch database. The user must be
-                          allowed to CREATE DATABASE. Default: $REHEARSAL_SERVER_URL.
+  --server <url>          Postgres (postgres://) or MySQL 8+ (mysql://) server for the
+                          scratch database. The user must be allowed to CREATE
+                          DATABASE. Default: $REHEARSAL_SERVER_URL.
                           Use a scratch or staging server, never production.
   --config <file>         Read options from this file. Default: rehearsal.yml,
                           rehearsal.yaml or rehearsal.json in the current directory.
@@ -70,7 +71,8 @@ ${presetHelp()}
   --no-reapply            Skip running up again after down.
   Commands get the scratch database as DATABASE_URL, REHEARSAL_DATABASE_URL,
   JDBC_DATABASE_URL, FLYWAY_URL/USER/PASSWORD and PGHOST/PGPORT/PGUSER/
-  PGPASSWORD/PGDATABASE. In commands, {url}, {jdbc_url}, {host}, {port}, {user},
+  PGPASSWORD/PGDATABASE (MySQL: MYSQL_HOST/MYSQL_TCP_PORT/MYSQL_PWD and
+  DB_HOST/DB_PORT/DB_USERNAME/DB_PASSWORD/DB_DATABASE). In commands, {url}, {jdbc_url}, {host}, {port}, {user},
   {password}, {database}, {dir} and {steps} are filled in.
   --migrations-dir <dir>  Value for {dir}.
   --url-env <NAME>        Also put the URL in this variable (repeatable).
@@ -227,10 +229,11 @@ export function parse(argv: string[]): Parsed | 'help' | 'version' {
   if (!serverUrl) throw new UsageError('Give the scratch Postgres server with --server or REHEARSAL_SERVER_URL');
   try {
     const u = new URL(serverUrl);
-    if (!/^postgres(ql)?:$/.test(u.protocol)) throw new Error();
+    if (!/^(postgres(ql)?|mysql):$/.test(u.protocol)) throw new Error();
   } catch {
-    throw new UsageError('--server must be a URL like postgres://user:password@host:5432/postgres');
+    throw new UsageError('--server must be a URL like postgres://user:password@host:5432/postgres or mysql://user:password@host:3306/mysql');
   }
+  const isMysql = /^mysql:/i.test(serverUrl);
 
   const sources: Source[] = [];
   if (values.template) sources.push({ kind: 'template', database: values.template });
@@ -357,6 +360,21 @@ export function parse(argv: string[]): Parsed | 'help' | 'version' {
     mask,
     cache: values.cache ? { refresh: !!values['cache-refresh'], ttlMs: num(values['cache-ttl'], 'cache-ttl', 24) * 3_600_000 } : undefined,
   };
+  if (isMysql) {
+    const pgOnly: [string, unknown][] = [
+      ['--sample', values.sample],
+      ['--mask', options.mask],
+      ['--cache', values.cache],
+      ['--traffic', values.traffic],
+      ['--check-queries', values['check-queries']],
+      ['--max-wal', values['max-wal']],
+    ];
+    const used = pgOnly.filter(([, v]) => v !== undefined && v !== false).map(([k]) => k);
+    if (used.length) throw new UsageError(`${used.join(', ')} ${used.length === 1 ? 'is' : 'are'} Postgres-only for now; MySQL supports the rollback, data, lock and statement checks`);
+    if (options.source.kind === 'url' && !/^mysql:/i.test(options.source.url)) throw new UsageError('With a MySQL --server, --from-url must be a mysql:// URL too');
+  } else if (options.source.kind === 'url' && /^mysql:/i.test(options.source.url)) {
+    throw new UsageError('--from-url is a MySQL URL, so --server must be a MySQL server too');
+  }
   return { options, format, json: values.json, markdown: values.markdown, sarif: values.sarif, failOn, configFile: configPath };
 }
 

@@ -544,7 +544,11 @@ describe('command line', () => {
     assert.equal(noSource.status, 2);
     assert.match(noSource.stderr, /exactly one source/);
     assert.match(run(['--server', 'postgres://localhost/postgres', '--template', 't']).stderr, /--up, --up-file, --step-up or --preset/);
-    assert.match(run(['--server', 'mysql://localhost/db', '--template', 't', '--up', 'x']).stderr, /postgres:\/\//);
+    assert.match(run(['--server', 'http://localhost/db', '--template', 't', '--up', 'x']).stderr, /postgres:\/\/.*mysql:\/\//);
+    const my = run(['--server', 'mysql://localhost/db', '--template', 't', '--up', 'x', '--traffic', '--mask']);
+    assert.equal(my.status, 2);
+    assert.match(my.stderr, /--mask, --traffic are Postgres-only for now/);
+    assert.match(run(['--server', 'mysql://localhost/db', '--from-url', 'postgres://h/db', '--up', 'x']).stderr, /must be a mysql:\/\/ URL too/);
     assert.match(run(['--help']).stdout, /up {2}→ {2}down {2}→ {2}up again/);
   });
 });
