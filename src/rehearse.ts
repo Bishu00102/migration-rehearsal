@@ -161,6 +161,20 @@ interface Ctx {
   log: (msg: string) => void;
 }
 
+/** Why a step may look like it changed nothing, worded for what actually ran. */
+function noChangeDetails(o: Options, step: Step, engineName: string): string[] {
+  const out =
+    step.kind === 'sql'
+      ? ['The SQL ran but changed no schema or data that the rehearsal compares.']
+      : [
+          'Either there were no pending migrations, or the command migrated a different database.',
+          `Commands get the scratch database as DATABASE_URL and ${engineName === 'mysql' ? 'MYSQL_* / DB_*' : 'PG*'} variables. Check that your tool reads one of them, or pass --url-env NAME.`,
+        ];
+  if (o.ignoreTables.length) out.push(`Changes to ignored tables (${o.ignoreTables.join(', ')}) are not compared.`);
+  if (o.data === 'count') out.push('With --data count only row counts are compared, so edits to existing rows do not show.');
+  return out;
+}
+
 const fileOf = (o: Options, step: Step) => (step.kind === 'sql' ? relative(o.cwd, resolve(o.cwd, step.file)).replace(/\\/g, '/') : undefined);
 
 async function execStep(ctx: Ctx, step: Step, label: string): Promise<{ ok: boolean; exitCode: number | null; output: string; command: string }> {
@@ -238,7 +252,13 @@ async function runPhase(
       phase: label,
       file,
       title: `"${label}" failed${res.exitCode !== null && s.kind === 'command' ? ` with exit code ${res.exitCode}` : ''}`,
-      details: res.output.trim().split('\n').slice(-20),
+      details: [
+        ...res.output.trim().split('\n').slice(-20),
+        // A common slip: SQL passed where a shell command is expected.
+        ...(s.kind === 'command' && /^\s*(select|insert|update|delete|alter|create|drop|truncate|begin|with)\s/i.test(s.command)
+          ? [`--${kind === 'down' ? 'down' : 'up'} runs a shell command. To run SQL, put it in a file and use --${kind === 'down' ? 'down' : 'up'}-file.`]
+          : []),
+      ],
     });
   }
   if (o.maxWalBytes > 0 && walBytes !== null && walBytes > o.maxWalBytes) {
@@ -509,7 +529,7 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
             id: 'UP_NO_CHANGE',
             severity: 'warning',
             title: `"${o.iterate!.up.kind === 'command' ? o.iterate!.up.command : 'up'}" changed nothing in the scratch database`,
-            details: ['Either there were no pending migrations, or the command migrated a different database.', `Commands get the scratch database as DATABASE_URL and ${engine.name === 'mysql' ? 'MYSQL_* / DB_*' : 'PG*'} variables. Check that your tool reads one of them, or pass --url-env NAME.`],
+            details: noChangeDetails(o, o.iterate!.up, engine.name),
           });
         }
         break;
@@ -528,7 +548,7 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
           phase: label,
           file,
           title: `"${label}" changed nothing in the scratch database`,
-          details: ['Either there were no pending migrations, or the command migrated a different database.', `Commands get the scratch database as DATABASE_URL and ${engine.name === 'mysql' ? 'MYSQL_* / DB_*' : 'PG*'} variables. Check that your tool reads one of them, or pass --url-env NAME.`],
+          details: noChangeDetails(o, step.up, engine.name),
         });
       }
       const invalid = Object.entries(after.schema).filter(([k, v]) => k.startsWith('index ') && v.def.endsWith('(INVALID)') && !prev.schema[k]?.def.endsWith('(INVALID)'));
@@ -638,7 +658,15 @@ export async function rehearse(o: Options, log: (msg: string) => void = () => {}
     }
     return finish();
   } catch (err) {
-    findings.push({ id: 'SETUP_FAILED', severity: 'error', title: 'The rehearsal could not run', details: String((err as Error).message).split('\n') });
+    const e = err as Error & { code?: string };
+    const details = String(e.message).split('\n');
+    // Connection problems: say which server, and what to check.
+    if (['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH', 'ECONNRESET'].includes(e.code ?? '')) {
+      details.push(`Could not reach the scratch server ${redact(o.serverUrl)}. Is it running, and are the host and port right?`);
+    } else if (e.code === '28P01' || e.code === '28000' || e.code === 'ER_ACCESS_DENIED_ERROR') {
+      details.push(`The scratch server ${redact(o.serverUrl)} refused the user or password.`);
+    }
+    findings.push({ id: 'SETUP_FAILED', severity: 'error', title: 'The rehearsal could not run', details });
     return finish();
   } finally {
     await traffic?.end();

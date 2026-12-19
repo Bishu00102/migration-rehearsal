@@ -580,6 +580,41 @@ describe('config file, presets and SARIF', () => {
 });
 
 describe('command line', () => {
+  test('clear messages for common slips', async () => {
+    const run = (args, env = {}) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: { ...process.env, REHEARSAL_SERVER_URL: '', ...env } });
+    // A missing SQL file is a usage error, caught before any database is created.
+    const missing = run(['--server', 'postgres://localhost/postgres', '--template', 't', '--up-file', 'no-such-file.sql']);
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /--up-file no-such-file\.sql: file not found/);
+    // cache: a bad option or an unreachable server gives a message, not a stack trace.
+    const badFlag = run(['cache', 'list', '--bogus']);
+    assert.equal(badFlag.status, 2);
+    assert.match(badFlag.stderr, /Unknown option '--bogus'/);
+    assert.doesNotMatch(badFlag.stderr, /\n\s+at /);
+    const down = run(['cache', 'list', '--server', 'postgres://u:secret@127.0.0.1:1/postgres']);
+    assert.equal(down.status, 2);
+    assert.match(down.stderr, /could not list cached copies on postgres:\/\/u:\*\*\*@127\.0\.0\.1:1/);
+    assert.doesNotMatch(down.stderr, /secret|\n\s+at /);
+    // An unreachable scratch server says which one.
+    const unreachable = run(['--server', 'postgres://u@127.0.0.1:1/postgres', '--template', 't', '--up-file', fx('good-up.sql'), '--format', 'json']);
+    assert.equal(unreachable.status, 2);
+    assert.match(unreachable.stdout, /Could not reach the scratch server postgres:\/\/u@127\.0\.0\.1:1/);
+  });
+
+  test('SQL passed to --up gets a hint to use --up-file', async () => {
+    const r = await rehearse(['--template', 'source', '--up', 'SELECT 1']);
+    assert.equal(r.code, 1);
+    assert.match(finding(r, 'UP_FAILED').details.join('\n'), /--up runs a shell command\. To run SQL, put it in a file and use --up-file/);
+  });
+
+  test('the no-change warning explains ignored tables and --data count', async () => {
+    const r = await rehearse(['--template', 'source', '--up-file', fx('cascade1-up.sql'), '--down-file', fx('cascade1-down.sql'), '--ignore-table', 'users']);
+    const f = finding(r, 'UP_NO_CHANGE');
+    assert.ok(f, ids(r).join());
+    assert.match(f.details.join('\n'), /The SQL ran but changed no schema or data/);
+    assert.match(f.details.join('\n'), /Changes to ignored tables \(users\) are not compared/);
+  });
+
   test('missing options are usage errors with exit code 2', () => {
     const run = (args, env = {}) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: { ...process.env, REHEARSAL_SERVER_URL: '', ...env } });
     assert.equal(run(['--up', 'x', '--template', 't']).status, 2);

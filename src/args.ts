@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { parseCheckQueries } from './checks.js';
@@ -249,6 +249,9 @@ export function parse(argv: string[]): Parsed | 'help' | 'version' {
   }
   const upFiles = values['up-file'] ?? [];
   const downFiles = values['down-file'] ?? [];
+  for (const [flag, files] of [['--up-file', upFiles], ['--down-file', downFiles]] as const) {
+    for (const f of files) if (!existsSync(resolve(cwd, f))) throw new UsageError(`${flag} ${f}: file not found (looked in ${cwd})`);
+  }
   if (values.up && upFiles.length) throw new UsageError('Give --up or --up-file, not both');
   if (values.down && downFiles.length) throw new UsageError('Give --down or --down-file, not both');
   const stepUp = values['step-up'] ?? (values.each || (preset?.each && !values.up && !upFiles.length) ? preset?.stepUp : undefined);
